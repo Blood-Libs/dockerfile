@@ -1,0 +1,171 @@
+/// Source spans and structured error diagnostics for Dockerfile / Containerfile parsing and graph analysis.
+namespace dockerfile
+
+/// Source location span covering 1-based inclusive line numbers and 0-based byte offsets `[byte_start, byte_end)`.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start_line: u64,
+    pub end_line: u64,
+    pub byte_start: u64,
+    pub byte_end: u64,
+}
+
+/// Construct a `Span` from explicit 1-based lines and 0-based byte offsets.
+pub fn Span.new(start_line: u64, end_line: u64, byte_start: u64, byte_end: u64) -> Span {
+    Span { start_line, end_line, byte_start, byte_end }
+}
+
+/// Merge two spans so the result covers both `[a, b]`.
+pub fn Span.merge(a: Span, b: Span) -> Span {
+    let sl: u64 = if a.start_line <= b.start_line { a.start_line } else { b.start_line }
+    let el: u64 = if a.end_line >= b.end_line { a.end_line } else { b.end_line }
+    let bs: u64 = if a.byte_start <= b.byte_start { a.byte_start } else { b.byte_start }
+    let be: u64 = if a.byte_end >= b.byte_end { a.byte_end } else { b.byte_end }
+    Span { start_line: sl, end_line: el, byte_start: bs, byte_end: be }
+}
+
+/// Classification of Dockerfile parse and stage-graph errors.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    EmptyInstruction,
+    UnknownInstruction,
+    InvalidDirective,
+    InvalidSyntax,
+    MissingArgument,
+    TooManyArguments,
+    InvalidFlag,
+    InvalidImageRef,
+    InvalidDigest,
+    InvalidExecJson,
+    UnterminatedQuote,
+    UnterminatedHeredoc,
+    InvalidHeredoc,
+    InvalidExpose,
+    InvalidHealthcheck,
+    InvalidOnbuild,
+    InvalidStageRef,
+    StageCycle,
+    InvalidEscape,
+}
+
+/// Structured diagnostic returned by Dockerfile parsing and stage graph validation.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: ErrorKind,
+    pub span: Span,
+    pub message: str,
+}
+
+/// Construct a structured `Error` diagnostic.
+pub fn Error.new(kind: ErrorKind, span: Span, message: str) -> Error {
+    Error {
+        kind,
+        span,
+        message: message.clone(),
+    }
+}
+
+/// Format an `Error` into a human-readable single-line diagnostic including line span and byte range.
+pub fn Error.format(e: Error) -> str {
+    if e.span.start_line == e.span.end_line {
+        "line ${e.span.start_line} (bytes ${e.span.byte_start}..${e.span.byte_end}): ${e.message}"
+    } else {
+        "lines ${e.span.start_line}-${e.span.end_line} (bytes ${e.span.byte_start}..${e.span.byte_end}): ${e.message}"
+    }
+}
+
+/// Shared pure ASCII/byte helper: slice `src[start..end]` as UTF-8 without trapping.
+priv fn slice_str(src: [u8], start: u64, end: u64) -> str {
+    if start >= end || start >= src.len {
+        return ""
+    }
+    let hi: u64 = if end <= src.len { end } else { src.len }
+    std.text.from_utf8_lossy(src[start..hi])
+}
+
+/// Shared helper: convert a byte to lowercase ASCII if in `'A'..'Z'`.
+@inline
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Shared helper: convert a byte to uppercase ASCII if in `'a'..'z'`.
+@inline
+priv fn ascii_upper(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+/// Shared helper: ASCII lowercase copy of `s`.
+priv fn to_ascii_lower(s: str) -> str {
+    let bytes: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len)
+    for i in 0u64..bytes.len {
+        out.push_byte(ascii_lower(bytes[i]))
+    }
+    out.to_str() ?? ""
+}
+
+/// Shared helper: ASCII uppercase copy of `s`.
+priv fn to_ascii_upper(s: str) -> str {
+    let bytes: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len)
+    for i in 0u64..bytes.len {
+        out.push_byte(ascii_upper(bytes[i]))
+    }
+    out.to_str() ?? ""
+}
+
+/// Shared helper: case-insensitive ASCII equality between two strings.
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    let ba: [u8] = a
+    let bb: [u8] = b
+    if ba.len != bb.len { return false }
+    for i in 0u64..ba.len {
+        if ascii_lower(ba[i]) != ascii_lower(bb[i]) { return false }
+    }
+    true
+}
+
+/// Shared helper: test whether byte `b` is horizontal whitespace (`' '` or `'\t'`).
+@inline
+priv fn is_hspace(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+/// Shared helper: test whether byte `b` is ASCII alpha `'A'..'Z'` or `'a'..'z'`.
+@inline
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+/// Shared helper: test whether byte `b` is ASCII digit `'0'..'9'`.
+@inline
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// Shared helper: test whether byte `b` is ASCII hex digit `'0'..'9'`, `'a'..'f'`, or `'A'..'F'`.
+@inline
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+/// Shared helper: test whether byte `b` is ASCII alphanumeric or `'_'`.
+@inline
+priv fn is_ident_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 95u8
+}
+
+/// Shared helper: trim leading and trailing horizontal whitespace (`' '`, `'\t'`) from `s`.
+priv fn trim_hspace(s: str) -> str {
+    let b: [u8] = s
+    let lo: u64 = 0u64
+    while lo < b.len && is_hspace(b[lo]) {
+        lo += 1u64
+    }
+    let hi: u64 = b.len
+    while hi > lo && is_hspace(b[hi - 1u64]) {
+        hi -= 1u64
+    }
+    slice_str(b, lo, hi)
+}

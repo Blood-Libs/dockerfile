@@ -1,0 +1,388 @@
+/// Tests for multi-stage dependency graph (`stages.blood`), POSIX Docker variable expansion
+/// (`expand.blood`), built-in security/best-practice linter (`lint.blood`), and Dockerfile/JSON
+/// serialization (`format.blood`).
+namespace dockerfile
+
+// =============================================================================
+// 1. Multi-Stage Dependency Graph & Topological Ordering
+// =============================================================================
+
+test "stages: complex multi-stage graph, FROM <stage>, COPY --from=<stage|index>, root & topo order" {
+    let src: str = r#"ARG GO_VER=1.22
+FROM golang:${GO_VER}-alpine AS base
+WORKDIR /src
+
+FROM base AS backend
+RUN go build -o /out/api ./cmd/api
+
+FROM node:20-alpine AS frontend
+WORKDIR /web
+RUN npm run build
+
+FROM scratch AS final
+COPY --from=backend /out/api /api
+COPY --from=frontend /web/dist /static
+COPY --from=0 /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+COPY --from=nginx:1.25-alpine /etc/nginx/mime.types /etc/mime.types
+ENTRYPOINT ["/api"]
+"#
+    let df: Dockerfile = parse(src)?
+    let graph: StageGraph = df.stage_graph()
+    assert graph.global_args.len() == 1u64
+    assert graph.stages.len() == 4u64
+    assert graph.unresolved_refs.is_empty()
+    assert graph.duplicate_names.is_empty()
+
+    // Stage 0: base
+    assert graph.stages[0u64].name == .Some("base")
+    assert graph.stages[0u64].dependencies.is_empty()
+
+    // Stage 1: backend inherits from stage 0 (`base`)
+    assert graph.stages[1u64].parent == .Stage(0u64)
+    assert graph.stages[1u64].root == .Image(ImageRef.parse(r#"golang:${GO_VER}-alpine"#))
+    assert graph.stages[1u64].dependencies.len() == 1u64
+    assert graph.stages[1u64].dependencies[0u64].kind == .FromBase
+    assert graph.stages[1u64].dependencies[0u64].target_stage == 0u64
+
+    // Stage 3: final depends on backend (1), frontend (2), index 0 (base), plus external nginx
+    assert graph.stages[3u64].parent == .Scratch
+    assert graph.stages[3u64].root == .Scratch
+    assert graph.stages[3u64].dependencies.len() == 3u64
+    assert graph.stages[3u64].external_copy_refs == ["nginx:1.25-alpine"]
+
+    // Lookup by index and case-insensitive name
+    assert (graph.get("0") ?? graph.stages[3u64].clone()).index == 0u64
+    assert (graph.get("BACKEND") ?? graph.stages[0u64].clone()).index == 1u64
+    assert (graph.get_by_name("Final") ?? graph.stages[0u64].clone()).index == 3u64
+
+    // Deterministic topological order: dependencies always precede dependents
+    let order: Vec<u64> = graph.topological_order()?
+    assert order == [0u64, 1u64, 2u64, 3u64]
+    graph.validate()?
+}
+
+test "stages: forward stage reference resolves into valid topological order" {
+    let src: str = r#"FROM alpine:3.19 AS final
+COPY --from=builder /app /app
+
+FROM golang:1.22-alpine AS builder
+RUN go build -o /app
+"#
+    let df: Dockerfile = parse(src)?
+    let graph: StageGraph = df.stage_graph()
+    let order: Vec<u64> = graph.topological_order()?
+    assert order == [1u64, 0u64]
+}
+
+test "stages: cycle detection (self-cycle and mutual multi-stage cycle)" {
+    let self_cycle_src: str = r#"FROM alpine:3.19 AS loop
+COPY --from=loop /a /b
+"#
+    let g1: StageGraph = parse(self_cycle_src)?.stage_graph()
+    let is_self_cycle: bool = try {
+        let _ord: Vec<u64> = g1.topological_order()?
+        false
+    } catch {
+        Error { kind, .. } => kind == .StageCycle
+    }
+    assert is_self_cycle
+
+    let mutual_cycle_src: str = r#"FROM alpine:3.19 AS a
+COPY --from=b /x /x
+
+FROM alpine:3.19 AS b
+COPY --from=c /y /y
+
+FROM alpine:3.19 AS c
+COPY --from=a /z /z
+"#
+    let g2: StageGraph = parse(mutual_cycle_src)?.stage_graph()
+    let is_mutual_cycle: bool = try {
+        let _ord: Vec<u64> = g2.topological_order()?
+        false
+    } catch {
+        Error { kind, .. } => kind == .StageCycle
+    }
+    assert is_mutual_cycle
+}
+
+test "stages: invalid COPY --from stage index or nonexistent stage name rejected" {
+    let bad_idx: Dockerfile = parse("FROM alpine:3.19\nCOPY --from=5 /a /b\n")?
+    let g1: StageGraph = bad_idx.stage_graph()
+    assert g1.unresolved_refs.len() == 1u64
+    let is_bad_idx: bool = try {
+        g1.validate()?
+        false
+    } catch {
+        Error { kind, .. } => kind == .InvalidStageRef
+    }
+    assert is_bad_idx
+
+    let bad_name: Dockerfile = parse("FROM alpine:3.19 AS app\nCOPY --from=ghost /a /b\n")?
+    let g2: StageGraph = bad_name.stage_graph()
+    assert g2.unresolved_refs.len() == 1u64
+    let is_bad_name: bool = try {
+        let _ord: Vec<u64> = g2.topological_order()?
+        false
+    } catch {
+        Error { kind, .. } => kind == .InvalidStageRef
+    }
+    assert is_bad_name
+}
+
+// =============================================================================
+// 2. POSIX Variable Expansion & Global/Stage Scoping
+// =============================================================================
+
+test "expand: POSIX vars, :-, -, :+, +, nested defaults, and escapes" {
+    let env: VarEnv = VarEnv.new()
+    env.set("SET", "hello")
+    env.set("EMPTY", "")
+
+    assert expand_word(r#"$SET world"#, env) == "hello world"
+    assert expand_word(r#"${SET}_world"#, env) == "hello_world"
+    assert expand_word(r#"$UNSET!"#, env) == "!"
+    assert expand_word(r#"${UNSET}"#, env) == ""
+
+    // :- (unset OR empty triggers default)
+    assert expand_word(r#"${SET:-fallback}"#, env) == "hello"
+    assert expand_word(r#"${EMPTY:-fallback}"#, env) == "fallback"
+    assert expand_word(r#"${UNSET:-fallback}"#, env) == "fallback"
+
+    // - (ONLY unset triggers default; empty stays empty)
+    assert expand_word(r#"${SET-fallback}"#, env) == "hello"
+    assert expand_word(r#"${EMPTY-fallback}"#, env) == ""
+    assert expand_word(r#"${UNSET-fallback}"#, env) == "fallback"
+
+    // :+ (set AND non-empty triggers alt)
+    assert expand_word(r#"${SET:+alt}"#, env) == "alt"
+    assert expand_word(r#"${EMPTY:+alt}"#, env) == ""
+    assert expand_word(r#"${UNSET:+alt}"#, env) == ""
+
+    // + (set even if empty triggers alt)
+    assert expand_word(r#"${SET+alt}"#, env) == "alt"
+    assert expand_word(r#"${EMPTY+alt}"#, env) == "alt"
+    assert expand_word(r#"${UNSET+alt}"#, env) == ""
+
+    // Nested default expression
+    assert expand_word(r#"${UNSET:-${EMPTY:-$SET-default}}"#, env) == "hello-default"
+
+    // Escapes
+    assert expand_word(r#"\$SET"#, env) == r#"$SET"#
+    assert expand_word(r#"\\$SET"#, env) == r#"\hello"#
+    assert expand_word_with_escape(r#"`$SET $SET"#, env, 96u8) == r#"$SET hello"#
+}
+
+test "expand: global ARG scope in FROM and strict resolution (upstream image.rs cases)" {
+    let df1: Dockerfile = parse(r#"ARG BASE=alpine
+ARG NESTED=${BASE}
+ARG TAG
+FROM ${NESTED}:${TAG:-3.19}
+"#)?
+    assert resolve_from_image(df1, 0u64, VarEnv.new()) == .Some(ImageRef.parse("alpine:3.19"))
+    assert resolve_from_image_strict(df1, 0u64, VarEnv.new()) == .Some(ImageRef.parse("alpine:3.19"))
+
+    // Override TAG via build_args
+    let overrides: VarEnv = VarEnv.new()
+    overrides.set("TAG", "3.20")
+    assert resolve_from_image(df1, 0u64, overrides) == .Some(ImageRef.parse("alpine:3.20"))
+
+    // Unset global ARG without default -> strict returns None
+    let df_unset: Dockerfile = parse(r#"ARG image
+FROM $image
+"#)?
+    assert resolve_from_image_strict(df_unset, 0u64, VarEnv.new()).is_none()
+
+    // ARG after FROM is NOT in FROM's global scope
+    let df_after: Dockerfile = parse(r#"FROM $image
+ARG image=alpine:3.19
+"#)?
+    assert resolve_from_image_strict(df_after, 0u64, VarEnv.new()).is_none()
+
+    // Recursive variable cycle stops cleanly in strict mode without trapping
+    let cyc_env: VarEnv = VarEnv.new()
+    cyc_env.set("A", r#"$B"#)
+    cyc_env.set("B", r#"$A"#)
+    assert expand_word_strict(r#"$A"#, cyc_env, 92u8).is_none()
+}
+
+test "expand: stage ARG + ENV scoping rules (re-declaration inherits global default, ENV shadows ARG)" {
+    let src: str = r#"ARG GLOBAL_VER=1.0
+ARG UNUSED_GLOBAL=secret
+FROM alpine:3.19
+ARG GLOBAL_VER
+ARG LOCAL_PORT=8080
+ENV PORT=$LOCAL_PORT GREETING="v${GLOBAL_VER}"
+ENV LOCAL_PORT=9090 FINAL="$LOCAL_PORT/$GREETING"
+"#
+    let df: Dockerfile = parse(src)?
+    let env: VarEnv = stage_effective_env(df, 0u64, VarEnv.new())
+
+    // UNUSED_GLOBAL was never re-declared inside the stage -> NOT visible!
+    assert !env.contains("UNUSED_GLOBAL")
+    // GLOBAL_VER was re-declared with `ARG GLOBAL_VER` -> inherited `1.0`!
+    assert env.get("GLOBAL_VER") == .Some("1.0")
+    assert env.get("PORT") == .Some("8080")
+    assert env.get("GREETING") == .Some("v1.0")
+    // ENV LOCAL_PORT=9090 shadowed ARG LOCAL_PORT=8080!
+    assert env.get("LOCAL_PORT") == .Some("9090")
+    assert env.get("FINAL") == .Some("9090/v1.0")
+
+    // With build_args overriding LOCAL_PORT
+    let ba: VarEnv = VarEnv.new()
+    ba.set("LOCAL_PORT", "3000")
+    let env_ov: VarEnv = stage_effective_env(df, 0u64, ba)
+    assert env_ov.get("PORT") == .Some("3000")
+    assert env_ov.get("LOCAL_PORT") == .Some("9090")
+}
+
+// =============================================================================
+// 3. Built-in Security & Best-Practice Linter
+// =============================================================================
+
+priv fn has_lint_code(diags: Vec<LintDiagnostic>, code: str) -> bool {
+    for i in 0u64..diags.len() {
+        if diags[i].code == code { return true }
+    }
+    false
+}
+
+test "lint: all 11 security & best-practice rules fire accurately" {
+    let bad_df: str = r#"FROM ubuntu:latest AS dup
+MAINTAINER Old Author <old@example.com>
+WORKDIR relative/dir
+ADD localfile.txt /app/
+RUN sudo apt-get update && ln -sf /bin/bash /bin/sh
+ENV DB_PASSWORD=demo_pw_value API_KEY=demo_api_value
+ARG SECRET_TOKEN=demo_tok_value
+USER appuser
+USER root
+CMD ./start.sh
+ENTRYPOINT ./entry.sh
+
+FROM alpine AS dup
+COPY --from=missing_stage /a /b
+"#
+    let df: Dockerfile = parse(bad_df)?
+    let diags: Vec<LintDiagnostic> = df.lint()
+
+    assert has_lint_code(diags, "DL3006") // ubuntu:latest + untagged alpine
+    assert has_lint_code(diags, "DL3002") // last USER root
+    assert has_lint_code(diags, "DL3020") // ADD localfile.txt
+    assert has_lint_code(diags, "DL3000") // WORKDIR relative/dir
+    assert has_lint_code(diags, "DL3004") // RUN sudo ...
+    assert has_lint_code(diags, "DL4000") // MAINTAINER
+    assert has_lint_code(diags, "DL3025") // shell form CMD/ENTRYPOINT
+    assert has_lint_code(diags, "DL4005") // ln -sf /bin/bash /bin/sh
+    assert has_lint_code(diags, "BL001")  // DB_PASSWORD, API_KEY, SECRET_TOKEN
+    assert has_lint_code(diags, "BL002")  // COPY --from=missing_stage
+    assert has_lint_code(diags, "BL003")  // duplicate stage name `dup`
+}
+
+test "lint: hardened production multi-stage Dockerfile produces 0 findings and check=skip works" {
+    let clean_df: str = r#"# syntax=docker/dockerfile:1.7
+ARG ALPINE_TAG=3.19
+FROM alpine:${ALPINE_TAG} AS builder
+WORKDIR /build
+ADD https://example.com/archive.tar.gz /build/
+ADD bundle.tar.gz /build/
+RUN echo pseudocode && mkdir -p /out
+USER root
+USER 1000:1000
+
+FROM scratch AS runtime
+COPY --from=builder /out /app
+COPY --from=alpine:3.19 /etc/passwd /etc/passwd
+ARG API_KEY
+ENV APP_ENV=production
+WORKDIR /app
+USER 1000
+ENTRYPOINT ["/app/server"]
+CMD ["--listen", ":8080"]
+"#
+    let df: Dockerfile = parse(clean_df)?
+    let diags: Vec<LintDiagnostic> = df.lint()
+    assert diags.is_empty()
+
+    // `# check=skip=DL3006,DL3025` suppresses specifically those rules
+    let skipped: Dockerfile = parse("# check=skip=DL3006,DL3025\nFROM alpine\nCMD ./run\n")?
+    assert skipped.lint().is_empty()
+}
+
+// =============================================================================
+// 4. Serializer & JSON Export (validated with `std.json.decode`)
+// =============================================================================
+
+test "format: to_dockerfile_string clean roundtrip across directives, heredocs, flags, and ONBUILD" {
+    let src: str = r#"# syntax=docker/dockerfile:1.7
+ARG VER=3.19
+FROM --platform=linux/amd64 alpine:${VER} AS build
+WORKDIR /app
+ENV A=1 B="hello world"
+LABEL "com.example.desc"="line 1\nline 2"
+RUN --mount=type=cache,target=/cache <<EOF
+echo "building"
+EOF
+COPY --chmod=755 <<A <<B /dest/
+file A
+A
+file B
+B
+EXPOSE 80 53/udp
+VOLUME ["/data"]
+SHELL ["/bin/sh", "-c"]
+USER 1000:1000
+STOPSIGNAL SIGINT
+HEALTHCHECK --interval=15s CMD ["true"]
+ONBUILD RUN echo triggered
+ENTRYPOINT ["/app/bin"]
+CMD ["--ok"]
+"#
+    let df1: Dockerfile = parse(src)?
+    let emitted1: str = to_dockerfile_string(df1)
+    let df2: Dockerfile = parse(emitted1)?
+    let emitted2: str = to_dockerfile_string(df2)
+    assert emitted1 == emitted2
+    assert df1.instructions.len() == df2.instructions.len()
+    assert df1.directives.syntax == df2.directives.syntax
+    assert df1.directives.escape == df2.directives.escape
+    assert df1.global_args.len() == df2.global_args.len()
+}
+
+test "format: to_json and lint_to_json produce valid RFC 8259 JSON verified via std.json.decode" {
+    let src: str = r#"# syntax=docker/dockerfile:1
+ARG VER=3.19
+FROM alpine:${VER} AS builder
+RUN echo "hello"
+FROM scratch AS final
+COPY --from=builder /bin/sh /sh
+CMD ["/sh"]
+"#
+    let df: Dockerfile = parse(src)?
+    let json_str: str = to_json(df)
+    let decoded: std.json.Value = std.json.decode<std.json.Value>(json_str)?
+    assert decoded.is_object()
+
+    let dirs: view std.json.Value = decoded.get_view("directives") ?? std.json.Value.parse("null")?
+    assert (dirs.get_view("syntax") ?? std.json.Value.parse("null")?).as_str() == .Some("docker/dockerfile:1")
+    assert (dirs.get_view("escape") ?? std.json.Value.parse("null")?).as_str() == .Some("\\")
+
+    let gargs: view std.json.Value = decoded.get_view("global_args") ?? std.json.Value.parse("null")?
+    assert gargs.is_array() && gargs.len() == 1u64
+
+    let instrs: view std.json.Value = decoded.get_view("instructions") ?? std.json.Value.parse("null")?
+    assert instrs.is_array() && instrs.len() == 6u64
+
+    let stages: view std.json.Value = decoded.get_view("stages") ?? std.json.Value.parse("null")?
+    assert stages.is_array() && stages.len() == 2u64
+    let st1: view std.json.Value = stages.at_view(1u64) ?? std.json.Value.parse("null")?
+    assert (st1.get_view("name") ?? std.json.Value.parse("null")?).as_str() == .Some("final")
+    let deps: view std.json.Value = st1.get_view("dependencies") ?? std.json.Value.parse("null")?
+    assert deps.is_array() && deps.len() == 1u64
+
+    // lint_to_json decodes cleanly as JSON array
+    let bad: Dockerfile = parse("FROM alpine\nWORKDIR rel\n")?
+    let lint_json: str = lint_to_json(bad.lint())
+    let lint_val: std.json.Value = std.json.decode<std.json.Value>(lint_json)?
+    assert lint_val.is_array() && lint_val.len() == 2u64
+}

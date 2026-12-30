@@ -1,0 +1,571 @@
+/// Byte-level Dockerfile / Containerfile lexer: UTF-8 BOM handling, top-of-file parser directives
+/// (`# syntax=`, `# escape=`, `# check=`), exact `(start_line, end_line, byte_start, byte_end)` spans,
+/// BuildKit line continuations with inline comment/blank skipping, and BuildKit heredocs.
+namespace dockerfile
+
+/// Raw physical line index in the original UTF-8 input buffer.
+@derive(Copy)
+priv struct RawLine {
+    priv line_num: u64,
+    priv byte_start: u64,
+    priv content_end: u64,
+    priv raw_end: u64,
+}
+
+/// Heredoc header marker discovered on a logical instruction line.
+priv struct HeredocMarker {
+    priv delimiter: str,
+    priv chomp: bool,
+    priv expand: bool,
+}
+
+/// Assembled logical statement ready for instruction-level parsing.
+priv struct LogicalStmt {
+    priv keyword: str,
+    priv raw_keyword: str,
+    priv args: str,
+    priv heredocs: Vec<Heredoc>,
+    priv span: Span,
+    priv args_byte_start: u64,
+}
+
+/// Output of the lexical pre-pass over a Dockerfile.
+priv struct LexResult {
+    priv directives: ParserDirectives,
+    priv statements: Vec<LogicalStmt>,
+    priv comments: Vec<Comment>,
+}
+
+/// Index all physical lines of `src`, skipping an optional UTF-8 BOM (`0xEF 0xBB 0xBF`).
+priv fn scan_raw_lines(src: [u8]) -> Vec<RawLine> {
+    let lines: Vec<RawLine> = Vec.new<RawLine>()
+    let n: u64 = src.len
+    let pos: u64 = 0u64
+    if n >= 3u64 && src[0u64] == 0xEFu8 && src[1u64] == 0xBBu8 && src[2u64] == 0xBFu8 {
+        pos = 3u64
+    }
+    if pos >= n {
+        return lines
+    }
+    let line_num: u64 = 1u64
+    while pos < n {
+        let start: u64 = pos
+        while pos < n && src[pos] != 10u8 {
+            pos += 1u64
+        }
+        let content_end: u64 = pos
+        if content_end > start && src[content_end - 1u64] == 13u8 {
+            content_end -= 1u64
+        }
+        let raw_end: u64 = if pos < n && src[pos] == 10u8 {
+            pos += 1u64
+            pos
+        } else {
+            pos
+        }
+        lines.push(RawLine {
+            line_num,
+            byte_start: start,
+            content_end,
+            raw_end,
+        })
+        line_num += 1u64
+    }
+    lines
+}
+
+/// Skip horizontal whitespace starting at `lo` within `src[..hi]`.
+priv fn skip_hspace_in(src: [u8], lo: u64, hi: u64) -> u64 {
+    let i: u64 = lo
+    while i < hi && is_hspace(src[i]) {
+        i += 1u64
+    }
+    i
+}
+
+/// Trim trailing horizontal whitespace before `hi` down to `lo`.
+priv fn rtrim_hspace_in(src: [u8], lo: u64, hi: u64) -> u64 {
+    let end: u64 = hi
+    while end > lo && is_hspace(src[end - 1u64]) {
+        end -= 1u64
+    }
+    end
+}
+
+/// Attempt to parse a top-of-file parser directive `# key = value`.
+/// Returns `.Some((lower_key, value))` ONLY if the line starts with `#` followed by a known
+/// BuildKit directive name (`syntax`, `escape`, `check`) and `=`.
+priv fn try_parse_directive_line(src: [u8], line: RawLine) -> Option<(str, str)> {
+    let p: u64 = skip_hspace_in(src, line.byte_start, line.content_end)
+    if p >= line.content_end || src[p] != 35u8 {
+        return .None
+    }
+    p = skip_hspace_in(src, p + 1u64, line.content_end)
+    let key_start: u64 = p
+    if p >= line.content_end || !is_ascii_alpha(src[p]) {
+        return .None
+    }
+    while p < line.content_end && (is_ascii_alpha(src[p]) || is_ascii_digit(src[p])) {
+        p += 1u64
+    }
+    let key_end: u64 = p
+    p = skip_hspace_in(src, p, line.content_end)
+    if p >= line.content_end || src[p] != 61u8 {
+        return .None
+    }
+    let key_lower: str = to_ascii_lower(slice_str(src, key_start, key_end))
+    if key_lower != "syntax" && key_lower != "escape" && key_lower != "check" {
+        return .None
+    }
+    let val_start: u64 = skip_hspace_in(src, p + 1u64, line.content_end)
+    let val_end: u64 = rtrim_hspace_in(src, val_start, line.content_end)
+    let val: str = slice_str(src, val_start, val_end)
+    .Some((key_lower, val))
+}
+
+/// Check if raw line `src[lo..content_end]` starts with keyword `LABEL` (case-insensitive) followed by whitespace.
+priv fn starts_with_label_kw(buf: [u8]) -> bool {
+    if buf.len < 6u64 { return false }
+    if ascii_lower(buf[0u64]) != 108u8 { return false } // l
+    if ascii_lower(buf[1u64]) != 97u8 { return false }  // a
+    if ascii_lower(buf[2u64]) != 98u8 { return false }  // b
+    if ascii_lower(buf[3u64]) != 101u8 { return false } // e
+    if ascii_lower(buf[4u64]) != 108u8 { return false } // l
+    is_hspace(buf[5u64])
+}
+
+/// Return `true` if scanning `bytes` leaves an unclosed double-quoted string (respecting `escape`).
+priv fn has_unclosed_double_quote(bytes: [u8], escape: u8) -> bool {
+    let in_dq: bool = false
+    let in_sq: bool = false
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        if in_dq {
+            if b == escape && i + 1u64 < bytes.len {
+                i += 2u64
+                continue
+            }
+            if b == 34u8 {
+                in_dq = false
+            }
+        } else if in_sq {
+            if b == 92u8 && i + 1u64 < bytes.len {
+                i += 2u64
+                continue
+            }
+            if b == 39u8 {
+                in_sq = false
+            }
+        } else {
+            if b == 34u8 {
+                in_dq = true
+            } else if b == 39u8 {
+                in_sq = true
+            }
+        }
+        i += 1u64
+    }
+    in_dq
+}
+
+/// Look ahead from `next_idx` to confirm a multiline double-quoted `LABEL` actually closes on a subsequent line.
+priv fn multiline_quote_closes(src: [u8], lines: Vec<RawLine>, next_idx: u64, escape: u8) -> bool {
+    let i: u64 = next_idx
+    let in_dq: bool = true
+    while i < lines.len() {
+        let line: RawLine = lines[i]
+        let p: u64 = line.byte_start
+        while p < line.content_end {
+            let b: u8 = src[p]
+            if in_dq {
+                if b == escape && p + 1u64 < line.content_end {
+                    p += 2u64
+                    continue
+                }
+                if b == 34u8 {
+                    return true
+                }
+            }
+            p += 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Test whether `b` is valid inside an unquoted BuildKit heredoc delimiter (`[A-Za-z0-9._-]`).
+@inline
+priv fn is_heredoc_delim_byte(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 95u8 || b == 46u8 || b == 45u8
+}
+
+/// Test whether byte `b` can validly terminate an unquoted heredoc marker in shell/COPY syntax.
+@inline
+priv fn is_heredoc_after_byte(b: u8) -> bool {
+    is_hspace(b) || b == 59u8 || b == 38u8 || b == 124u8 || b == 62u8 || b == 41u8 || b == 10u8 || b == 13u8
+}
+
+/// Quick check whether `args` starts as a JSON exec array `["..."]` (which never introduces heredocs).
+priv fn looks_like_json_exec_array(args: str) -> bool {
+    let b: [u8] = args
+    let p: u64 = skip_hspace_in(b, 0u64, b.len)
+    if p >= b.len || b[p] != 91u8 { return false }
+    let q: u64 = skip_hspace_in(b, p + 1u64, b.len)
+    if q >= b.len { return false }
+    // `[]` or `["...`
+    if b[q] == 93u8 || b[q] == 34u8 {
+        let end: u64 = rtrim_hspace_in(b, p, b.len)
+        return end > p && b[end - 1u64] == 93u8
+    }
+    false
+}
+
+/// Scan a logical `RUN`, `COPY`, or `ADD` argument string for BuildKit heredoc markers
+/// (`<<EOF`, `<<-EOF`, `<<"EOF"`, `<<'EOF'`, `<<-"EOF"`, `<<-'EOF'`), respecting quotes and ignoring `<<<`.
+priv fn scan_heredoc_markers(args: str, escape: u8, stmt_span: Span) -> Vec<HeredocMarker> fails { Error } {
+    let markers: Vec<HeredocMarker> = Vec.new<HeredocMarker>()
+    if looks_like_json_exec_array(args) {
+        return markers
+    }
+    let b: [u8] = args
+    let n: u64 = b.len
+    let in_sq: bool = false
+    let in_dq: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u8 = b[i]
+        if in_sq {
+            if ch == 39u8 { in_sq = false }
+            i += 1u64
+            continue
+        }
+        if in_dq {
+            if ch == escape && i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            if ch == 34u8 { in_dq = false }
+            i += 1u64
+            continue
+        }
+        if ch == escape && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if ch == 39u8 {
+            in_sq = true
+            i += 1u64
+            continue
+        }
+        if ch == 34u8 {
+            in_dq = true
+            i += 1u64
+            continue
+        }
+        if ch == 60u8 && i + 1u64 < n && b[i + 1u64] == 60u8 {
+            // Skip bash here-string `<<<`
+            if i + 2u64 < n && b[i + 2u64] == 60u8 {
+                i += 3u64
+                continue
+            }
+            // Also require start of line or delimiter/whitespace before `<<` (or fd digit like `0<<EOF`)
+            let p: u64 = i + 2u64
+            let chomp: bool = false
+            if p < n && b[p] == 45u8 {
+                chomp = true
+                p += 1u64
+            }
+            if p >= n {
+                i += 2u64
+                continue
+            }
+            // Quoted delimiter: <<"EOF" or <<'EOF'
+            if b[p] == 34u8 || b[p] == 39u8 {
+                let qchar: u8 = b[p]
+                let dstart: u64 = p + 1u64
+                let q: u64 = dstart
+                while q < n && b[q] != qchar {
+                    q += 1u64
+                }
+                if q >= n {
+                    fail Error.new(.InvalidHeredoc, stmt_span, "unterminated quote in heredoc delimiter")
+                }
+                if q == dstart {
+                    fail Error.new(.InvalidHeredoc, stmt_span, "empty heredoc delimiter")
+                }
+                let delim: str = slice_str(b, dstart, q)
+                markers.push(HeredocMarker {
+                    delimiter: delim,
+                    chomp,
+                    expand: false,
+                })
+                i = q + 1u64
+                continue
+            }
+            // Unquoted delimiter (no space after `<<` or `<<-`, avoiding shell bit-shift `1 << 2`)
+            if is_heredoc_delim_byte(b[p]) && !is_ascii_digit(b[p]) {
+                let dstart: u64 = p
+                while p < n && is_heredoc_delim_byte(b[p]) {
+                    p += 1u64
+                }
+                if p == n || is_heredoc_after_byte(b[p]) {
+                    let delim: str = slice_str(b, dstart, p)
+                    markers.push(HeredocMarker {
+                        delimiter: delim,
+                        chomp,
+                        expand: true,
+                    })
+                    i = p
+                    continue
+                }
+            }
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    markers
+}
+
+/// Strip leading ASCII tab (`'\t'` = `9u8`) bytes from `src[lo..hi]` for `<<-` heredoc chomping.
+priv fn strip_leading_tabs(src: [u8], lo: u64, hi: u64) -> u64 {
+    let p: u64 = lo
+    while p < hi && src[p] == 9u8 {
+        p += 1u64
+    }
+    p
+}
+
+/// Perform full lexical pre-pass on Dockerfile source text `input`:
+/// extracts parser directives, comments, logical statements with continuations resolved, and heredoc bodies.
+priv fn lex_dockerfile(input: str) -> LexResult fails { Error } {
+    let src: [u8] = input
+    let lines: Vec<RawLine> = scan_raw_lines(src)
+    let directives: ParserDirectives = ParserDirectives.default()
+    let comments: Vec<Comment> = Vec.new<Comment>()
+    let statements: Vec<LogicalStmt> = Vec.new<LogicalStmt>()
+
+    // 1. Scan top-of-file parser directives before any blank line, comment, or instruction.
+    let idx: u64 = 0u64
+    let escape_seen: bool = false
+    while idx < lines.len() {
+        let line: RawLine = lines[idx]
+        if try_parse_directive_line(src, line) is .Some(kv) {
+            let dspan: Span = Span.new(line.line_num, line.line_num, line.byte_start, line.content_end)
+            if kv.0 == "syntax" {
+                if directives.syntax.is_some() {
+                    fail Error.new(.InvalidDirective, dspan, "duplicate parser directive 'syntax'")
+                }
+                if kv.1.is_empty() {
+                    fail Error.new(.InvalidDirective, dspan, "empty 'syntax' parser directive")
+                }
+                directives.syntax = .Some(kv.1.clone())
+                directives.raw.push(Directive { name: kv.0, value: kv.1, span: dspan })
+            } else if kv.0 == "escape" {
+                if escape_seen {
+                    fail Error.new(.InvalidDirective, dspan, "duplicate parser directive 'escape'")
+                }
+                let vb: [u8] = kv.1
+                if vb.len != 1u64 || (vb[0u64] != 92u8 && vb[0u64] != 96u8) {
+                    fail Error.new(.InvalidDirective, dspan, "invalid escape directive '${kv.1}': must be '\\' or '`'")
+                }
+                directives.escape = vb[0u64]
+                escape_seen = true
+                directives.raw.push(Directive { name: kv.0, value: kv.1, span: dspan })
+            } else if kv.0 == "check" {
+                if directives.check.is_some() {
+                    fail Error.new(.InvalidDirective, dspan, "duplicate parser directive 'check'")
+                }
+                directives.check = .Some(kv.1.clone())
+                directives.raw.push(Directive { name: kv.0, value: kv.1, span: dspan })
+            }
+            idx += 1u64
+        } else {
+            break
+        }
+    }
+
+    let escape: u8 = directives.escape
+
+    // 2. Assemble logical statements, handling line continuations, mid-continuation comments, and heredocs.
+    while idx < lines.len() {
+        let line: RawLine = lines[idx]
+        let first_non_ws: u64 = skip_hspace_in(src, line.byte_start, line.content_end)
+        if first_non_ws >= line.content_end {
+            idx += 1u64
+            continue
+        }
+        if src[first_non_ws] == 35u8 {
+            let cspan: Span = Span.new(line.line_num, line.line_num, first_non_ws, line.content_end)
+            comments.push(Comment {
+                text: slice_str(src, first_non_ws, line.content_end),
+                span: cspan,
+            })
+            idx += 1u64
+            continue
+        }
+
+        // Start of a logical statement.
+        let stmt_start_line: u64 = line.line_num
+        let stmt_end_line: u64 = line.line_num
+        let stmt_byte_start: u64 = first_non_ws
+        let stmt_byte_end: u64 = rtrim_hspace_in(src, first_non_ws, line.content_end)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+        let is_first_line: bool = true
+
+        while idx < lines.len() {
+            let cur: RawLine = lines[idx]
+            let lo: u64 = if is_first_line {
+                skip_hspace_in(src, cur.byte_start, cur.content_end)
+            } else {
+                cur.byte_start
+            }
+            let hi: u64 = cur.content_end
+            let trimmed_end: u64 = rtrim_hspace_in(src, lo, hi)
+            let has_cont: bool = trimmed_end > lo && src[trimmed_end - 1u64] == escape
+
+            if has_cont {
+                // Append content before the continuation escape character.
+                if trimmed_end - 1u64 > lo {
+                    buf.push_bytes(src[lo..(trimmed_end - 1u64)])
+                }
+                stmt_end_line = cur.line_num
+                stmt_byte_end = trimmed_end
+                is_first_line = false
+                idx += 1u64
+
+                // BuildKit: skip blank lines and `#` comments inside a line continuation.
+                let found_next_content: bool = false
+                while idx < lines.len() {
+                    let peek: RawLine = lines[idx]
+                    let p_ws: u64 = skip_hspace_in(src, peek.byte_start, peek.content_end)
+                    if p_ws >= peek.content_end {
+                        idx += 1u64
+                        continue
+                    }
+                    if src[p_ws] == 35u8 {
+                        let cspan: Span = Span.new(peek.line_num, peek.line_num, p_ws, peek.content_end)
+                        comments.push(Comment {
+                            text: slice_str(src, p_ws, peek.content_end),
+                            span: cspan,
+                        })
+                        stmt_end_line = peek.line_num
+                        stmt_byte_end = peek.content_end
+                        idx += 1u64
+                        continue
+                    }
+                    found_next_content = true
+                    break
+                }
+                if !found_next_content {
+                    break
+                }
+            } else {
+                // Check for multiline quoted LABEL (where a literal newline sits inside double quotes).
+                let tentative_len: u64 = buf.len()
+                if hi > lo {
+                    buf.push_bytes(src[lo..hi])
+                }
+                stmt_end_line = cur.line_num
+                stmt_byte_end = trimmed_end
+                is_first_line = false
+                idx += 1u64
+
+                let view_now: [u8] = buf.view_of()
+                if starts_with_label_kw(view_now)
+                    && has_unclosed_double_quote(view_now, escape)
+                    && idx < lines.len()
+                    && multiline_quote_closes(src, lines, idx, escape)
+                {
+                    buf.push_byte(10u8)
+                    continue
+                }
+                // Keep tentative_len referenced cleanly (suppress unused warning if any)
+                if tentative_len == 0u64 && buf.len() == 0u64 {
+                    break
+                }
+                break
+            }
+        }
+
+        let logical: str = buf.to_str() ?? ""
+        let lb: [u8] = logical
+        // Extract instruction keyword.
+        let kw_end: u64 = 0u64
+        while kw_end < lb.len && !is_hspace(lb[kw_end]) && lb[kw_end] != 10u8 {
+            kw_end += 1u64
+        }
+        let raw_kw: str = slice_str(lb, 0u64, kw_end)
+        let kw_upper: str = to_ascii_upper(raw_kw)
+        let arg_lo: u64 = skip_hspace_in(lb, kw_end, lb.len)
+        let arg_hi: u64 = rtrim_hspace_in(lb, arg_lo, lb.len)
+        let args_str: str = slice_str(lb, arg_lo, arg_hi)
+        let args_byte_start: u64 = stmt_byte_start + arg_lo
+
+        let stmt_span: Span = Span.new(stmt_start_line, stmt_end_line, stmt_byte_start, stmt_byte_end)
+
+        // 3. Extract BuildKit heredoc bodies for RUN / COPY / ADD.
+        let heredocs: Vec<Heredoc> = Vec.new<Heredoc>()
+        if kw_upper == "RUN" || kw_upper == "COPY" || kw_upper == "ADD" {
+            let markers: Vec<HeredocMarker> = scan_heredoc_markers(args_str, escape, stmt_span)?
+            for m_idx in 0u64..markers.len() {
+                let marker: HeredocMarker = markers[m_idx].clone()
+                let hd_start_line: u64 = if idx < lines.len() { lines[idx].line_num } else { stmt_end_line }
+                let hd_byte_start: u64 = if idx < lines.len() { lines[idx].byte_start } else { stmt_byte_end }
+                let hd_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+                let closed: bool = false
+                let hd_end_line: u64 = hd_start_line
+                let hd_byte_end: u64 = hd_byte_start
+                while idx < lines.len() {
+                    let hline: RawLine = lines[idx]
+                    let hlo: u64 = if marker.chomp {
+                        strip_leading_tabs(src, hline.byte_start, hline.content_end)
+                    } else {
+                        hline.byte_start
+                    }
+                    let line_text: str = slice_str(src, hlo, hline.content_end)
+                    idx += 1u64
+                    if line_text == marker.delimiter {
+                        closed = true
+                        hd_end_line = hline.line_num
+                        hd_byte_end = hline.content_end
+                        break
+                    }
+                    if hline.content_end > hlo {
+                        hd_buf.push_bytes(src[hlo..hline.content_end])
+                    }
+                    hd_buf.push_byte(10u8)
+                }
+                if !closed {
+                    let eof_line: u64 = if lines.len() > 0u64 { lines[lines.len() - 1u64].line_num } else { stmt_end_line }
+                    fail Error.new(
+                        .UnterminatedHeredoc,
+                        Span.new(stmt_start_line, eof_line, stmt_byte_start, src.len),
+                        "unterminated heredoc: expected closing delimiter '${marker.delimiter}'",
+                    )
+                }
+                stmt_end_line = hd_end_line
+                stmt_byte_end = hd_byte_end
+                heredocs.push(Heredoc {
+                    delimiter: marker.delimiter,
+                    chomp: marker.chomp,
+                    expand: marker.expand,
+                    content: hd_buf.to_str() ?? "",
+                    span: Span.new(hd_start_line, hd_end_line, hd_byte_start, hd_byte_end),
+                })
+            }
+        }
+
+        statements.push(LogicalStmt {
+            keyword: kw_upper,
+            raw_keyword: raw_kw,
+            args: args_str,
+            heredocs,
+            span: Span.new(stmt_start_line, stmt_end_line, stmt_byte_start, stmt_byte_end),
+            args_byte_start,
+        })
+    }
+
+    LexResult { directives, statements, comments }
+}

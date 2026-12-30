@@ -1,0 +1,1130 @@
+/// Recursive-descent parser for all 18 Dockerfile / Containerfile instructions, BuildKit flags,
+/// JSON exec arrays, quoting/unescaping, heredocs, and nested `ONBUILD` instructions.
+namespace dockerfile
+
+/// Parse a Dockerfile / Containerfile from UTF-8 source text with default strict options.
+pub fn parse(input: str) -> Dockerfile fails { Error } {
+    parse_with(input, ParseOptions.default())?
+}
+
+/// Convenience method alias: `Dockerfile.parse(input)`.
+pub fn Dockerfile.parse(input: str) -> Dockerfile fails { Error } {
+    parse(input)?
+}
+
+/// Convenience method alias: `Dockerfile.parse_with(input, opts)`.
+pub fn Dockerfile.parse_with(input: str, opts: ParseOptions) -> Dockerfile fails { Error } {
+    parse_with(input, opts)?
+}
+
+/// Parse a Dockerfile / Containerfile with custom `ParseOptions`.
+pub fn parse_with(input: str, opts: ParseOptions) -> Dockerfile fails { Error } {
+    let lexed: LexResult = lex_dockerfile(input)?
+    let escape: u8 = lexed.directives.escape
+    let instructions: Vec<Instruction> = Vec.new<Instruction>()
+    let global_args: Vec<ArgDecl> = Vec.new<ArgDecl>()
+    let seen_from: bool = false
+    let next_stage_index: u64 = 0u64
+
+    for i in 0u64..lexed.statements.len() {
+        let stmt: LogicalStmt = lexed.statements[i].clone()
+        let ins: Instruction = parse_statement(
+            move stmt.keyword,
+            move stmt.raw_keyword,
+            move stmt.args,
+            move stmt.heredocs,
+            stmt.span,
+            stmt.args_byte_start,
+            escape,
+            opts,
+            false,
+            next_stage_index,
+        )?
+        match ins.kind {
+            .From(_) => {
+                seen_from = true
+                next_stage_index += 1u64
+            }
+            .Arg(a) => {
+                if !seen_from {
+                    for j in 0u64..a.args.len() {
+                        global_args.push(a.args[j].clone())
+                    }
+                }
+            }
+            _ => {}
+        }
+        instructions.push(ins)
+    }
+
+    Dockerfile {
+        directives: lexed.directives,
+        global_args,
+        instructions,
+        comments: lexed.comments,
+    }
+}
+
+/// Dispatch one logical statement to its corresponding instruction parser.
+priv fn parse_statement(
+    move keyword: str,
+    move raw_keyword: str,
+    move args: str,
+    move heredocs: Vec<Heredoc>,
+    span: Span,
+    args_byte_start: u64,
+    escape: u8,
+    opts: ParseOptions,
+    in_onbuild: bool,
+    stage_index: u64,
+) -> Instruction fails { Error } {
+    // Validate keyword consists purely of ASCII letters.
+    let kb: [u8] = raw_keyword
+    if kb.len == 0u64 {
+        fail Error.new(.EmptyInstruction, span, "empty instruction")
+    }
+    for i in 0u64..kb.len {
+        if !is_ascii_alpha(kb[i]) {
+            fail Error.new(.InvalidSyntax, span, "invalid instruction keyword '${raw_keyword}'")
+        }
+    }
+
+    if keyword == "FROM" {
+        if in_onbuild {
+            fail Error.new(.InvalidOnbuild, span, "ONBUILD cannot wrap a FROM instruction")
+        }
+        let from_instr: FromInstr = parse_from(args, span, args_byte_start, stage_index)?
+        return Instruction { keyword, span, kind: .From(from_instr) }
+    }
+    if keyword == "RUN" {
+        let run_instr: RunInstr = parse_run(args, move heredocs, span, args_byte_start)?
+        return Instruction { keyword: keyword.clone(), span, kind: .Run(run_instr) }
+    }
+    if keyword == "CMD" {
+        let cmd_form: CommandForm = parse_command_form(args, Vec.new<Heredoc>(), span, false)?
+        return Instruction { keyword: keyword.clone(), span, kind: .Cmd(CmdInstr { cmd: cmd_form }) }
+    }
+    if keyword == "ENTRYPOINT" {
+        let cmd_form: CommandForm = parse_command_form(args, Vec.new<Heredoc>(), span, false)?
+        return Instruction { keyword: keyword.clone(), span, kind: .Entrypoint(EntrypointInstr { cmd: cmd_form }) }
+    }
+    if keyword == "COPY" {
+        let copy_instr: CopyInstr = parse_copy(args, move heredocs, span, args_byte_start, escape)?
+        return Instruction { keyword: keyword.clone(), span, kind: .Copy(copy_instr) }
+    }
+    if keyword == "ADD" {
+        let add_instr: AddInstr = parse_add(args, move heredocs, span, args_byte_start, escape)?
+        return Instruction { keyword: keyword.clone(), span, kind: .Add(add_instr) }
+    }
+    if keyword == "ENV" {
+        let env_instr: EnvInstr = parse_env(args, span, args_byte_start, escape)?
+        return Instruction { keyword, span, kind: .Env(env_instr) }
+    }
+    if keyword == "ARG" {
+        let arg_instr: ArgInstr = parse_arg(args, span, args_byte_start, escape)?
+        return Instruction { keyword, span, kind: .Arg(arg_instr) }
+    }
+    if keyword == "LABEL" {
+        let label_instr: LabelInstr = parse_label(args, span, args_byte_start, escape)?
+        return Instruction { keyword, span, kind: .Label(label_instr) }
+    }
+    if keyword == "EXPOSE" {
+        let expose_instr: ExposeInstr = parse_expose(args, span, args_byte_start)?
+        return Instruction { keyword, span, kind: .Expose(expose_instr) }
+    }
+    if keyword == "WORKDIR" {
+        let path: str = trim_hspace(args)
+        if path.is_empty() {
+            fail Error.new(.MissingArgument, span, "WORKDIR requires a path argument")
+        }
+        return Instruction { keyword, span, kind: .Workdir(WorkdirInstr { path }) }
+    }
+    if keyword == "USER" {
+        let user_instr: UserInstr = parse_user(args, span)?
+        return Instruction { keyword, span, kind: .User(user_instr) }
+    }
+    if keyword == "VOLUME" {
+        let vol_instr: VolumeInstr = parse_volume(args, span, escape)?
+        return Instruction { keyword, span, kind: .Volume(vol_instr) }
+    }
+    if keyword == "SHELL" {
+        let shell_args: Vec<str> = parse_strict_exec_json(args, span)?
+        if shell_args.is_empty() {
+            fail Error.new(.InvalidExecJson, span, "SHELL requires a non-empty JSON string array")
+        }
+        return Instruction { keyword, span, kind: .Shell(ShellInstr { shell: shell_args }) }
+    }
+    if keyword == "STOPSIGNAL" {
+        let sig: str = parse_single_word(args, span, "STOPSIGNAL")?
+        return Instruction { keyword, span, kind: .Stopsignal(StopsignalInstr { signal: sig }) }
+    }
+    if keyword == "HEALTHCHECK" {
+        let hc_instr: HealthcheckInstr = parse_healthcheck(args, span, args_byte_start)?
+        return Instruction { keyword, span, kind: .Healthcheck(hc_instr) }
+    }
+    if keyword == "ONBUILD" {
+        if in_onbuild {
+            fail Error.new(.InvalidOnbuild, span, "ONBUILD chaining (ONBUILD ONBUILD) is not allowed")
+        }
+        let ob_instr: OnbuildInstr = parse_onbuild(args, span, args_byte_start, escape, opts, stage_index)?
+        return Instruction { keyword, span, kind: .Onbuild(ob_instr) }
+    }
+    if keyword == "MAINTAINER" {
+        if in_onbuild {
+            fail Error.new(.InvalidOnbuild, span, "ONBUILD cannot wrap a MAINTAINER instruction")
+        }
+        let text: str = trim_hspace(args)
+        if text.is_empty() {
+            fail Error.new(.MissingArgument, span, "MAINTAINER requires an argument")
+        }
+        return Instruction { keyword, span, kind: .Maintainer(MaintainerInstr { text }) }
+    }
+
+    if opts.allow_unknown {
+        return Instruction {
+            keyword,
+            span,
+            kind: .Unknown(UnknownInstr { keyword: raw_keyword, args }),
+        }
+    }
+    fail Error.new(.UnknownInstruction, span, "unknown Dockerfile instruction '${raw_keyword}'")
+}
+
+/// Parse a JSON exec array `["a", "b"]` strictly using RFC 8259 string decoding,
+/// also accepting an optional trailing comma before `]` for Dockerfile parser compatibility.
+priv fn parse_strict_exec_json(args: str, span: Span) -> Vec<str> fails { Error } {
+    let b: [u8] = args
+    let n: u64 = b.len
+    let p: u64 = skip_hspace_in(b, 0u64, n)
+    if p >= n || b[p] != 91u8 {
+        fail Error.new(.InvalidExecJson, span, "expected JSON string array starting with '['")
+    }
+    p += 1u64
+    let items: Vec<str> = Vec.new<str>()
+    p = skip_json_ws(b, p, n)
+    if p < n && b[p] == 93u8 {
+        p = skip_json_ws(b, p + 1u64, n)
+        if p < n {
+            fail Error.new(.InvalidExecJson, span, "unexpected trailing characters after JSON array")
+        }
+        return items
+    }
+    while p < n {
+        if b[p] != 34u8 {
+            fail Error.new(.InvalidExecJson, span, "expected double-quoted JSON string element in exec array")
+        }
+        let s: str = std.json.get_str(b, mut p) catch {
+            _ => fail Error.new(.InvalidExecJson, span, "malformed JSON string in exec array")
+        }
+        items.push(s)
+        p = skip_json_ws(b, p, n)
+        if p >= n {
+            fail Error.new(.InvalidExecJson, span, "unterminated JSON exec array (missing ']')")
+        }
+        if b[p] == 44u8 {
+            p = skip_json_ws(b, p + 1u64, n)
+            // Optional trailing comma before `]`
+            if p < n && b[p] == 93u8 {
+                p = skip_json_ws(b, p + 1u64, n)
+                if p < n {
+                    fail Error.new(.InvalidExecJson, span, "unexpected trailing characters after JSON array")
+                }
+                return items
+            }
+            continue
+        }
+        if b[p] == 93u8 {
+            p = skip_json_ws(b, p + 1u64, n)
+            if p < n {
+                fail Error.new(.InvalidExecJson, span, "unexpected trailing characters after JSON array")
+            }
+            return items
+        }
+        fail Error.new(.InvalidExecJson, span, "expected ',' or ']' in JSON exec array")
+    }
+    fail Error.new(.InvalidExecJson, span, "unterminated JSON exec array")
+}
+
+/// Skip JSON whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`).
+priv fn skip_json_ws(b: [u8], pos: u64, n: u64) -> u64 {
+    let i: u64 = pos
+    while i < n && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8) {
+        i += 1u64
+    }
+    i
+}
+
+/// Parse a `CommandForm` (`Shell`, `Exec`, or `Heredoc`).
+/// Disambiguates shell commands starting with `[` (such as POSIX `[ -f /etc/hosts ] && echo ok`)
+/// from JSON exec arrays `["cmd", "arg"]`.
+priv fn parse_command_form(
+    args: str,
+    move heredocs: Vec<Heredoc>,
+    span: Span,
+    allow_heredoc: bool,
+) -> CommandForm fails { Error } {
+    if allow_heredoc && !heredocs.is_empty() {
+        return .Heredoc {
+            command: trim_hspace(args),
+            heredocs,
+        }
+    }
+    let trimmed: str = trim_hspace(args)
+    if trimmed.is_empty() {
+        fail Error.new(.MissingArgument, span, "command instruction requires an argument")
+    }
+    let b: [u8] = trimmed
+    if b[0u64] == 91u8 {
+        // Distinguish intended JSON exec array (`[]` or `["...`) from POSIX shell test (`[ -f ... ]` or `[[ ... ]]`).
+        let q: u64 = skip_json_ws(b, 1u64, b.len)
+        if q < b.len && (b[q] == 34u8 || b[q] == 93u8) {
+            let parsed_exec: Vec<str> = parse_strict_exec_json(trimmed, span)?
+            return .Exec { args: parsed_exec }
+        }
+    }
+    .Shell { raw: trimmed }
+}
+
+/// Parse leading `--flag` / `--flag=value` options from `args`, returning `(flags, rest_offset)`.
+priv fn parse_leading_flags(
+    args: str,
+    span: Span,
+    args_byte_start: u64,
+    kind: str,
+) -> (Vec<Flag>, u64) fails { Error } {
+    let flags: Vec<Flag> = Vec.new<Flag>()
+    let b: [u8] = args
+    let n: u64 = b.len
+    let p: u64 = skip_hspace_in(b, 0u64, n)
+
+    while p + 2u64 <= n && b[p] == 45u8 && b[p + 1u64] == 45u8 {
+        let fstart: u64 = p
+        p += 2u64
+        let name_start: u64 = p
+        while p < n && (is_ascii_alpha(b[p]) || is_ascii_digit(b[p]) || b[p] == 45u8 || b[p] == 95u8) {
+            p += 1u64
+        }
+        let name_end: u64 = p
+        if name_end == name_start {
+            fail Error.new(.InvalidFlag, span, "empty flag name in ${kind}")
+        }
+        let fname: str = to_ascii_lower(slice_str(b, name_start, name_end))
+        let fval: Option<str> = .None
+        if p < n && b[p] == 61u8 {
+            p += 1u64
+            let vstart: u64 = p
+            let in_dq: bool = false
+            let in_sq: bool = false
+            while p < n {
+                let c: u8 = b[p]
+                if in_dq {
+                    if c == 92u8 && p + 1u64 < n {
+                        p += 2u64
+                        continue
+                    }
+                    if c == 34u8 { in_dq = false }
+                    p += 1u64
+                } else if in_sq {
+                    if c == 39u8 { in_sq = false }
+                    p += 1u64
+                } else if is_hspace(c) {
+                    break
+                } else {
+                    if c == 34u8 { in_dq = true }
+                    if c == 39u8 { in_sq = true }
+                    p += 1u64
+                }
+            }
+            if in_dq || in_sq {
+                fail Error.new(.UnterminatedQuote, span, "unterminated quote in flag '--${fname}'")
+            }
+            let raw_val: str = slice_str(b, vstart, p)
+            if raw_val.is_empty() {
+                fail Error.new(.InvalidFlag, span, "flag '--${fname}' requires a non-empty value")
+            }
+            fval = .Some(raw_val)
+        } else if p < n && !is_hspace(b[p]) {
+            fail Error.new(.InvalidFlag, span, "malformed flag '--${fname}' in ${kind}")
+        }
+
+        validate_flag(kind, fname, fval, span)?
+        flags.push(Flag {
+            name: fname,
+            value: fval,
+            span: Span.new(span.start_line, span.start_line, args_byte_start + fstart, args_byte_start + p),
+        })
+        p = skip_hspace_in(b, p, n)
+    }
+
+    (flags, p)
+}
+
+/// Validate that `--<name>` is a supported Dockerfile / BuildKit flag for `kind`.
+priv fn validate_flag(kind: str, name: str, value: Option<str>, span: Span) fails { Error } {
+    if kind == "FROM" {
+        if name != "platform" {
+            fail Error.new(.InvalidFlag, span, "unsupported FROM flag '--${name}'")
+        }
+        if value.is_none() {
+            fail Error.new(.InvalidFlag, span, "FROM flag '--platform' requires '=value'")
+        }
+        return
+    }
+    if kind == "RUN" {
+        if name != "mount" && name != "network" && name != "security" {
+            fail Error.new(.InvalidFlag, span, "unsupported RUN flag '--${name}'")
+        }
+        if value.is_none() {
+            fail Error.new(.InvalidFlag, span, "RUN flag '--${name}' requires '=value'")
+        }
+        return
+    }
+    if kind == "COPY" {
+        if name == "link" || name == "parents" {
+            return
+        }
+        if name != "from" && name != "chown" && name != "chmod" && name != "exclude" {
+            fail Error.new(.InvalidFlag, span, "unsupported COPY flag '--${name}'")
+        }
+        if value.is_none() {
+            fail Error.new(.InvalidFlag, span, "COPY flag '--${name}' requires '=value'")
+        }
+        return
+    }
+    if kind == "ADD" {
+        if name == "link" || name == "keep-git-dir" || name == "unpack" {
+            return
+        }
+        if name != "checksum" && name != "chown" && name != "chmod" && name != "exclude" {
+            fail Error.new(.InvalidFlag, span, "unsupported ADD flag '--${name}'")
+        }
+        if value.is_none() {
+            fail Error.new(.InvalidFlag, span, "ADD flag '--${name}' requires '=value'")
+        }
+        return
+    }
+    if kind == "HEALTHCHECK" {
+        if name != "interval"
+            && name != "timeout"
+            && name != "start-period"
+            && name != "start-interval"
+            && name != "retries"
+        {
+            fail Error.new(.InvalidFlag, span, "unsupported HEALTHCHECK flag '--${name}'")
+        }
+        if value.is_none() {
+            fail Error.new(.InvalidFlag, span, "HEALTHCHECK flag '--${name}' requires '=value'")
+        }
+        return
+    }
+}
+
+/// Split `text` on horizontal whitespace into tokens, respecting double and single quotes.
+priv fn split_shell_words(text: str, escape: u8, span: Span) -> Vec<str> fails { Error } {
+    let words: Vec<str> = Vec.new<str>()
+    let b: [u8] = text
+    let n: u64 = b.len
+    let p: u64 = skip_hspace_in(b, 0u64, n)
+    while p < n {
+        let tok: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+        let in_dq: bool = false
+        let in_sq: bool = false
+        while p < n {
+            let c: u8 = b[p]
+            if in_dq {
+                if c == escape && p + 1u64 < n {
+                    tok.push_byte(b[p + 1u64])
+                    p += 2u64
+                    continue
+                }
+                if c == 34u8 {
+                    in_dq = false
+                    p += 1u64
+                    continue
+                }
+                tok.push_byte(c)
+                p += 1u64
+            } else if in_sq {
+                if c == 39u8 {
+                    in_sq = false
+                    p += 1u64
+                    continue
+                }
+                tok.push_byte(c)
+                p += 1u64
+            } else if is_hspace(c) {
+                break
+            } else if c == 34u8 {
+                in_dq = true
+                p += 1u64
+            } else if c == 39u8 {
+                in_sq = true
+                p += 1u64
+            } else if c == escape && p + 1u64 < n && is_hspace(b[p + 1u64]) {
+                tok.push_byte(b[p + 1u64])
+                p += 2u64
+            } else {
+                tok.push_byte(c)
+                p += 1u64
+            }
+        }
+        if in_dq || in_sq {
+            fail Error.new(.UnterminatedQuote, span, "unterminated quote in instruction arguments")
+        }
+        words.push(tok.to_str() ?? "")
+        p = skip_hspace_in(b, p, n)
+    }
+    words
+}
+
+/// Validate a Dockerfile stage alias (`AS <name>`): must start with ASCII letter and contain `[A-Za-z0-9._-]`.
+priv fn is_valid_stage_alias(alias: str) -> bool {
+    let b: [u8] = alias
+    if b.len == 0u64 || !is_ascii_alpha(b[0u64]) { return false }
+    for i in 1u64..b.len {
+        let c: u8 = b[i]
+        if !is_ascii_alpha(c) && !is_ascii_digit(c) && c != 95u8 && c != 45u8 && c != 46u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Parse `FROM [--platform=...] <image> [AS <alias>]`.
+priv fn parse_from(args: str, span: Span, args_byte_start: u64, stage_index: u64) -> FromInstr fails { Error } {
+    let (flags, rest_pos) = parse_leading_flags(args, span, args_byte_start, "FROM")?
+    let b: [u8] = args
+    let rest: str = slice_str(b, rest_pos, b.len)
+    let words: Vec<str> = split_shell_words(rest, 92u8, span)?
+    if words.is_empty() {
+        fail Error.new(.MissingArgument, span, "FROM requires an image reference")
+    }
+    let image_raw: str = words[0u64].clone()
+    let image: ImageRef = ImageRef.parse(image_raw)
+    if image.repository.is_empty() {
+        fail Error.new(.InvalidImageRef, span, "invalid empty image repository in FROM '${image_raw}'")
+    }
+    if image.digest is .Some(d) {
+        if !is_valid_digest(d) {
+            fail Error.new(.InvalidDigest, span, "invalid image digest '@${d}' in FROM")
+        }
+    }
+
+    let alias: Option<str> = .None
+    if words.len() == 1u64 {
+        // No AS clause
+    } else if words.len() == 3u64 {
+        if !ascii_eq_ignore_case(words[1u64], "as") {
+            fail Error.new(.InvalidSyntax, span, "expected 'AS' in FROM instruction, got '${words[1u64]}'")
+        }
+        let al: str = words[2u64].clone()
+        if !is_valid_stage_alias(al) {
+            fail Error.new(.InvalidSyntax, span, "invalid stage alias '${al}' in FROM")
+        }
+        alias = .Some(al)
+    } else if words.len() == 2u64 && ascii_eq_ignore_case(words[1u64], "as") {
+        fail Error.new(.MissingArgument, span, "FROM ... AS requires a stage name")
+    } else {
+        fail Error.new(.TooManyArguments, span, "unexpected extra arguments in FROM instruction")
+    }
+
+    FromInstr {
+        flags,
+        image_raw,
+        image,
+        alias,
+        stage_index,
+    }
+}
+
+/// Parse `RUN [--mount=...] [--network=...] [--security=...] <shell | exec | heredoc>`.
+priv fn parse_run(
+    args: str,
+    move heredocs: Vec<Heredoc>,
+    span: Span,
+    args_byte_start: u64,
+) -> RunInstr fails { Error } {
+    let (flags, rest_pos) = parse_leading_flags(args, span, args_byte_start, "RUN")?
+    let b: [u8] = args
+    let rest: str = slice_str(b, rest_pos, b.len)
+    let cmd: CommandForm = parse_command_form(rest, move heredocs, span, true)?
+    RunInstr { flags, cmd }
+}
+
+/// Shared parser for `COPY` and `ADD` path lists (exec JSON array, shell pathspecs, or heredoc sources).
+priv fn parse_transfer_paths(
+    rest: str,
+    heredocs: Vec<Heredoc>,
+    kind: str,
+    escape: u8,
+    span: Span,
+) -> (Vec<str>, str, bool) fails { Error } {
+    let trimmed: str = trim_hspace(rest)
+    if trimmed.is_empty() {
+        fail Error.new(.MissingArgument, span, "${kind} requires at least one source and a destination")
+    }
+    let b: [u8] = trimmed
+    let is_exec: bool = false
+    let items: Vec<str> = if heredocs.is_empty() && b[0u64] == 91u8 {
+        is_exec = true
+        parse_strict_exec_json(trimmed, span)?
+    } else {
+        split_shell_words(trimmed, escape, span)?
+    }
+    if items.len() < 2u64 {
+        fail Error.new(.MissingArgument, span, "${kind} requires at least one source and a destination")
+    }
+    let last_idx: u64 = items.len() - 1u64
+    let dest: str = items[last_idx].clone()
+    let sources: Vec<str> = Vec.new<str>()
+    for i in 0u64..last_idx {
+        sources.push(items[i].clone())
+    }
+    (sources, dest, is_exec)
+}
+
+/// Parse `COPY [flags...] <srcs...> <dest>`.
+priv fn parse_copy(
+    args: str,
+    move heredocs: Vec<Heredoc>,
+    span: Span,
+    args_byte_start: u64,
+    escape: u8,
+) -> CopyInstr fails { Error } {
+    let (flags, rest_pos) = parse_leading_flags(args, span, args_byte_start, "COPY")?
+    let b: [u8] = args
+    let rest: str = slice_str(b, rest_pos, b.len)
+    let (sources, destination, is_exec_form) = parse_transfer_paths(rest, heredocs, "COPY", escape, span)?
+    CopyInstr {
+        flags,
+        sources,
+        destination,
+        heredocs,
+        is_exec_form,
+    }
+}
+
+/// Parse `ADD [flags...] <srcs...> <dest>`.
+priv fn parse_add(
+    args: str,
+    move heredocs: Vec<Heredoc>,
+    span: Span,
+    args_byte_start: u64,
+    escape: u8,
+) -> AddInstr fails { Error } {
+    let (flags, rest_pos) = parse_leading_flags(args, span, args_byte_start, "ADD")?
+    let b: [u8] = args
+    let rest: str = slice_str(b, rest_pos, b.len)
+    let (sources, destination, is_exec_form) = parse_transfer_paths(rest, heredocs, "ADD", escape, span)?
+    AddInstr {
+        flags,
+        sources,
+        destination,
+        heredocs,
+        is_exec_form,
+    }
+}
+
+/// Read a single-quoted `'...'` or double-quoted `"..."` string starting at `b[pos]`,
+/// returning `(unescaped_str, next_pos)`.
+priv fn read_quoted_value(b: [u8], pos: u64, escape: u8, span: Span) -> (str, u64) fails { Error } {
+    let n: u64 = b.len
+    let qchar: u8 = b[pos]
+    let p: u64 = pos + 1u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+
+    while p < n {
+        let c: u8 = b[p]
+        if c == qchar {
+            return (out.to_str() ?? "", p + 1u64)
+        }
+        if qchar == 34u8 && c == escape && p + 1u64 < n {
+            let nxt: u8 = b[p + 1u64]
+            if escape == 92u8 {
+                if nxt == 34u8 { out.push_byte(34u8) }
+                else if nxt == 92u8 { out.push_byte(92u8) }
+                else if nxt == 110u8 { out.push_byte(10u8) }
+                else if nxt == 114u8 { out.push_byte(13u8) }
+                else if nxt == 116u8 { out.push_byte(9u8) }
+                else if nxt == 39u8 { out.push_byte(39u8) }
+                else if nxt == 10u8 {
+                    // Escaped newline inside quoted string is stripped
+                } else {
+                    out.push_byte(nxt)
+                }
+            } else {
+                // Non-backslash escape char (e.g. backtick ` on Windows): preserve `\` literally
+                if nxt == 34u8 || nxt == escape {
+                    out.push_byte(nxt)
+                } else if nxt == 10u8 {
+                    // Escaped newline inside quoted string is stripped
+                } else {
+                    out.push_byte(c)
+                    out.push_byte(nxt)
+                }
+            }
+            p += 2u64
+            continue
+        }
+        if qchar == 39u8 && c == 92u8 && p + 1u64 < n && (b[p + 1u64] == 39u8 || b[p + 1u64] == 92u8) {
+            out.push_byte(b[p + 1u64])
+            p += 2u64
+            continue
+        }
+        out.push_byte(c)
+        p += 1u64
+    }
+    fail Error.new(.UnterminatedQuote, span, "unterminated quoted string")
+}
+
+/// Read an unquoted `ENV`/`ARG`/`LABEL` value starting at `b[pos]` until unquoted horizontal whitespace.
+priv fn read_unquoted_value(b: [u8], pos: u64, escape: u8) -> (str, u64) {
+    let n: u64 = b.len
+    let p: u64 = pos
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    while p < n && !is_hspace(b[p]) {
+        if b[p] == escape && p + 1u64 < n && (is_hspace(b[p + 1u64]) || b[p + 1u64] == escape) {
+            out.push_byte(b[p + 1u64])
+            p += 2u64
+            continue
+        }
+        out.push_byte(b[p])
+        p += 1u64
+    }
+    (out.to_str() ?? "", p)
+}
+
+/// Read a value after `=` in `ENV` / `LABEL` / `ARG`, rejecting glued trailing characters after quotes.
+priv fn read_assigned_value(b: [u8], pos: u64, escape: u8, span: Span) -> (str, u64) fails { Error } {
+    let n: u64 = b.len
+    if pos >= n || is_hspace(b[pos]) {
+        return ("", pos)
+    }
+    if b[pos] == 34u8 || b[pos] == 39u8 {
+        let (val, next_p) = read_quoted_value(b, pos, escape, span)?
+        if next_p < n && !is_hspace(b[next_p]) {
+            fail Error.new(.InvalidSyntax, span, "unexpected characters immediately after closing quote")
+        }
+        return (val, next_p)
+    }
+    read_unquoted_value(b, pos, escape)
+}
+
+/// Unquote a legacy `ENV`/`LABEL` value if the entire value is a single properly closed quoted string.
+priv fn decode_legacy_value(raw: str, escape: u8, span: Span) -> str fails { Error } {
+    let trimmed: str = trim_hspace(raw)
+    let b: [u8] = trimmed
+    if b.len >= 2u64 && (b[0u64] == 34u8 || b[0u64] == 39u8) {
+        let (val, next_p) = read_quoted_value(b, 0u64, escape, span)?
+        if next_p == b.len {
+            return val
+        }
+        // Only reject glued trailing non-space if it looks like `"foo"bar` (no spaces inside remainder)
+        if next_p < b.len && !is_hspace(b[next_p]) {
+            fail Error.new(.InvalidSyntax, span, "unexpected characters immediately after closing quote")
+        }
+    }
+    trimmed
+}
+
+/// Parse `ENV <k=v ... | legacy k v>`.
+priv fn parse_env(args: str, span: Span, args_byte_start: u64, escape: u8) -> EnvInstr fails { Error } {
+    let b: [u8] = args
+    let n: u64 = b.len
+    let p: u64 = skip_hspace_in(b, 0u64, n)
+    if p >= n {
+        fail Error.new(.MissingArgument, span, "ENV requires at least one key/value pair")
+    }
+
+    // Inspect first token to decide modern `k=v` vs legacy `k v`.
+    let kstart: u64 = p
+    while p < n && !is_hspace(b[p]) && b[p] != 61u8 {
+        p += 1u64
+    }
+    if p == kstart {
+        fail Error.new(.InvalidSyntax, span, "ENV key cannot be empty")
+    }
+
+    if p < n && b[p] == 61u8 {
+        // Modern `k=v` form (one or more pairs).
+        let vars: Vec<KeyValue> = Vec.new<KeyValue>()
+        let cur: u64 = kstart
+        while cur < n {
+            let pair_start: u64 = cur
+            let key_lo: u64 = cur
+            while cur < n && !is_hspace(b[cur]) && b[cur] != 61u8 {
+                cur += 1u64
+            }
+            if cur == key_lo {
+                fail Error.new(.InvalidSyntax, span, "empty ENV key")
+            }
+            if cur >= n || b[cur] != 61u8 {
+                fail Error.new(.InvalidSyntax, span, "expected '=' after ENV key '${slice_str(b, key_lo, cur)}'")
+            }
+            let key: str = slice_str(b, key_lo, cur)
+            cur += 1u64
+            let (val, next_cur) = read_assigned_value(b, cur, escape, span)?
+            vars.push(KeyValue {
+                key,
+                value: val,
+                span: Span.new(span.start_line, span.end_line, args_byte_start + pair_start, args_byte_start + next_cur),
+            })
+            cur = skip_hspace_in(b, next_cur, n)
+        }
+        return EnvInstr { vars, is_legacy: false }
+    }
+
+    // Legacy `ENV key value` form (single pair).
+    let key: str = slice_str(b, kstart, p)
+    let vstart: u64 = skip_hspace_in(b, p, n)
+    if vstart >= n {
+        fail Error.new(.MissingArgument, span, "legacy ENV '${key}' requires a value")
+    }
+    let raw_val: str = slice_str(b, vstart, n)
+    let val: str = decode_legacy_value(raw_val, escape, span)?
+    let vars: Vec<KeyValue> = Vec.new<KeyValue>()
+    vars.push(KeyValue {
+        key,
+        value: val,
+        span: Span.new(span.start_line, span.end_line, args_byte_start + kstart, args_byte_start + n),
+    })
+    EnvInstr { vars, is_legacy: true }
+}
+
+/// Parse `ARG <name>[=<default>] ...` (supports single or multiple args per line per BuildKit).
+priv fn parse_arg(args: str, span: Span, args_byte_start: u64, escape: u8) -> ArgInstr fails { Error } {
+    let b: [u8] = args
+    let n: u64 = b.len
+    let p: u64 = skip_hspace_in(b, 0u64, n)
+    if p >= n {
+        fail Error.new(.MissingArgument, span, "ARG requires at least one argument name")
+    }
+    let decls: Vec<ArgDecl> = Vec.new<ArgDecl>()
+    while p < n {
+        let decl_start: u64 = p
+        let name_start: u64 = p
+        if !is_ascii_alpha(b[p]) && b[p] != 95u8 {
+            fail Error.new(.InvalidSyntax, span, "invalid ARG name starting at '${slice_str(b, p, n)}'")
+        }
+        while p < n && is_ident_char(b[p]) {
+            p += 1u64
+        }
+        let name: str = slice_str(b, name_start, p)
+        let default_value: Option<str> = .None
+        if p < n && b[p] == 61u8 {
+            p += 1u64
+            let (val, next_p) = read_assigned_value(b, p, escape, span)?
+            default_value = .Some(val)
+            p = next_p
+        } else if p < n && !is_hspace(b[p]) {
+            fail Error.new(.InvalidSyntax, span, "unexpected character in ARG '${name}'")
+        }
+        decls.push(ArgDecl {
+            name,
+            default_value,
+            span: Span.new(span.start_line, span.end_line, args_byte_start + decl_start, args_byte_start + p),
+        })
+        p = skip_hspace_in(b, p, n)
+    }
+    ArgInstr { args: decls }
+}
+
+/// Read a `LABEL` key (which may be double-quoted, single-quoted, or unquoted up to `=` or whitespace).
+priv fn read_label_key(b: [u8], pos: u64, escape: u8, span: Span) -> (str, u64) fails { Error } {
+    let n: u64 = b.len
+    if pos >= n {
+        fail Error.new(.MissingArgument, span, "expected LABEL key")
+    }
+    if b[pos] == 34u8 || b[pos] == 39u8 {
+        return read_quoted_value(b, pos, escape, span)?
+    }
+    let start: u64 = pos
+    let p: u64 = pos
+    while p < n && !is_hspace(b[p]) && b[p] != 61u8 {
+        p += 1u64
+    }
+    if p == start {
+        fail Error.new(.InvalidSyntax, span, "empty LABEL key")
+    }
+    (slice_str(b, start, p), p)
+}
+
+/// Parse `LABEL <k=v ... | legacy k v>`.
+priv fn parse_label(args: str, span: Span, args_byte_start: u64, escape: u8) -> LabelInstr fails { Error } {
+    let b: [u8] = args
+    let n: u64 = b.len
+    let p: u64 = skip_hspace_in(b, 0u64, n)
+    if p >= n {
+        fail Error.new(.MissingArgument, span, "LABEL requires at least one key/value pair")
+    }
+
+    let first_start: u64 = p
+    let (first_key, after_first_key) = read_label_key(b, p, escape, span)?
+
+    if after_first_key < n && b[after_first_key] == 61u8 {
+        // Modern `k=v` form.
+        let labels: Vec<KeyValue> = Vec.new<KeyValue>()
+        let (first_val, next_pos) = read_assigned_value(b, after_first_key + 1u64, escape, span)?
+        labels.push(KeyValue {
+            key: first_key,
+            value: first_val,
+            span: Span.new(span.start_line, span.end_line, args_byte_start + first_start, args_byte_start + next_pos),
+        })
+        let cur: u64 = skip_hspace_in(b, next_pos, n)
+        while cur < n {
+            let pair_start: u64 = cur
+            let (k, after_k) = read_label_key(b, cur, escape, span)?
+            if after_k >= n || b[after_k] != 61u8 {
+                fail Error.new(.InvalidSyntax, span, "expected '=' after LABEL key '${k}'")
+            }
+            let (v, next_cur) = read_assigned_value(b, after_k + 1u64, escape, span)?
+            labels.push(KeyValue {
+                key: k,
+                value: v,
+                span: Span.new(span.start_line, span.end_line, args_byte_start + pair_start, args_byte_start + next_cur),
+            })
+            cur = skip_hspace_in(b, next_cur, n)
+        }
+        return LabelInstr { labels, is_legacy: false }
+    }
+
+    // Legacy `LABEL key value` form (single pair).
+    let vstart: u64 = skip_hspace_in(b, after_first_key, n)
+    if vstart >= n {
+        fail Error.new(.MissingArgument, span, "LABEL '${first_key}' requires a value")
+    }
+    let raw_val: str = slice_str(b, vstart, n)
+    let val: str = decode_legacy_value(raw_val, escape, span)?
+    let labels: Vec<KeyValue> = Vec.new<KeyValue>()
+    labels.push(KeyValue {
+        key: first_key,
+        value: val,
+        span: Span.new(span.start_line, span.end_line, args_byte_start + first_start, args_byte_start + n),
+    })
+    LabelInstr { labels, is_legacy: true }
+}
+
+/// Validate a numeric port `1..=65535`, a numeric range `lo-hi`, or a variable expression containing `$`.
+priv fn is_valid_port_str(port: str) -> bool {
+    let b: [u8] = port
+    if b.len == 0u64 { return false }
+    for i in 0u64..b.len {
+        if b[i] == 36u8 { return true }
+    }
+    let dash: u64 = b.len
+    for i in 0u64..b.len {
+        if b[i] == 45u8 {
+            dash = i
+            break
+        }
+    }
+    if dash < b.len {
+        let lo_s: str = slice_str(b, 0u64, dash)
+        let hi_s: str = slice_str(b, dash + 1u64, b.len)
+        let lo_opt: Option<u64> = parse_port_u64(lo_s)
+        let hi_opt: Option<u64> = parse_port_u64(hi_s)
+        match (lo_opt, hi_opt) {
+            (.Some(lo), .Some(hi)) => lo >= 1u64 && hi <= 65535u64 && lo <= hi,
+            _ => false,
+        }
+    } else {
+        if parse_port_u64(port) is .Some(v) {
+            v >= 1u64 && v <= 65535u64
+        } else {
+            false
+        }
+    }
+}
+
+/// Strict unsigned decimal parser for ports (`<= 65535`).
+priv fn parse_port_u64(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.len == 0u64 || b.len > 5u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..b.len {
+        if !is_ascii_digit(b[i]) { return .None }
+        acc = acc * 10u64 + (b[i] - 48u8).to_u64()
+    }
+    .Some(acc)
+}
+
+/// Parse `EXPOSE <port>[/<tcp|udp|sctp>] ...`.
+priv fn parse_expose(args: str, span: Span, args_byte_start: u64) -> ExposeInstr fails { Error } {
+    let b: [u8] = args
+    let n: u64 = b.len
+    let p: u64 = skip_hspace_in(b, 0u64, n)
+    if p >= n {
+        fail Error.new(.MissingArgument, span, "EXPOSE requires at least one port")
+    }
+    let ports: Vec<PortSpec> = Vec.new<PortSpec>()
+    while p < n {
+        let tstart: u64 = p
+        while p < n && !is_hspace(b[p]) {
+            p += 1u64
+        }
+        let tok: str = slice_str(b, tstart, p)
+        let tb: [u8] = tok
+        let slash: u64 = tb.len
+        for i in 0u64..tb.len {
+            if tb[i] == 47u8 {
+                slash = i
+                break
+            }
+        }
+        let port_part: str = slice_str(tb, 0u64, slash)
+        let proto: str = if slash < tb.len {
+            to_ascii_lower(slice_str(tb, slash + 1u64, tb.len))
+        } else {
+            "tcp"
+        }
+        if !is_valid_port_str(port_part) {
+            fail Error.new(.InvalidExpose, span, "invalid EXPOSE port '${tok}'")
+        }
+        if proto != "tcp" && proto != "udp" && proto != "sctp" {
+            fail Error.new(.InvalidExpose, span, "invalid EXPOSE protocol '${proto}' in '${tok}'")
+        }
+        ports.push(PortSpec {
+            port: port_part,
+            protocol: proto,
+            span: Span.new(span.start_line, span.end_line, args_byte_start + tstart, args_byte_start + p),
+        })
+        p = skip_hspace_in(b, p, n)
+    }
+    ExposeInstr { ports }
+}
+
+/// Parse a single whitespace-delimited word argument (used by `STOPSIGNAL`).
+priv fn parse_single_word(args: str, span: Span, kind: str) -> str fails { Error } {
+    let words: Vec<str> = split_shell_words(args, 92u8, span)?
+    if words.is_empty() {
+        fail Error.new(.MissingArgument, span, "${kind} requires an argument")
+    }
+    if words.len() > 1u64 {
+        fail Error.new(.TooManyArguments, span, "${kind} accepts only a single argument")
+    }
+    words[0u64].clone()
+}
+
+/// Parse `USER <user>[:<group>]`.
+priv fn parse_user(args: str, span: Span) -> UserInstr fails { Error } {
+    let word: str = parse_single_word(args, span, "USER")?
+    let b: [u8] = word
+    let colon: u64 = b.len
+    for i in 0u64..b.len {
+        if b[i] == 58u8 {
+            colon = i
+            break
+        }
+    }
+    if colon == 0u64 {
+        fail Error.new(.InvalidSyntax, span, "USER name cannot be empty in '${word}'")
+    }
+    if colon < b.len {
+        let user: str = slice_str(b, 0u64, colon)
+        let group_str: str = slice_str(b, colon + 1u64, b.len)
+        if group_str.is_empty() {
+            fail Error.new(.InvalidSyntax, span, "USER group cannot be empty after ':' in '${word}'")
+        }
+        UserInstr { user, group: .Some(group_str) }
+    } else {
+        UserInstr { user: word, group: .None }
+    }
+}
+
+/// Parse `VOLUME <exec-json | path ...>`.
+priv fn parse_volume(args: str, span: Span, escape: u8) -> VolumeInstr fails { Error } {
+    let trimmed: str = trim_hspace(args)
+    if trimmed.is_empty() {
+        fail Error.new(.MissingArgument, span, "VOLUME requires at least one path")
+    }
+    let b: [u8] = trimmed
+    if b[0u64] == 91u8 {
+        let paths: Vec<str> = parse_strict_exec_json(trimmed, span)?
+        if paths.is_empty() {
+            fail Error.new(.MissingArgument, span, "VOLUME JSON array cannot be empty")
+        }
+        return VolumeInstr { paths, is_exec_form: true }
+    }
+    let paths: Vec<str> = split_shell_words(trimmed, escape, span)?
+    if paths.is_empty() {
+        fail Error.new(.MissingArgument, span, "VOLUME requires at least one path")
+    }
+    VolumeInstr { paths, is_exec_form: false }
+}
+
+/// Parse `HEALTHCHECK NONE | [--interval=...] [--timeout=...] [--start-period=...] [--start-interval=...] [--retries=...] CMD <...>`.
+priv fn parse_healthcheck(args: str, span: Span, args_byte_start: u64) -> HealthcheckInstr fails { Error } {
+    let trimmed: str = trim_hspace(args)
+    if trimmed.is_empty() {
+        fail Error.new(.InvalidHealthcheck, span, "HEALTHCHECK requires NONE or [options...] CMD <command>")
+    }
+    if ascii_eq_ignore_case(trimmed, "none") {
+        return HealthcheckInstr { kind: .None }
+    }
+    let (flags, rest_pos) = parse_leading_flags(args, span, args_byte_start, "HEALTHCHECK")?
+    let b: [u8] = args
+    let p: u64 = skip_hspace_in(b, rest_pos, b.len)
+    let kw_start: u64 = p
+    while p < b.len && !is_hspace(b[p]) {
+        p += 1u64
+    }
+    let sub_kw: str = slice_str(b, kw_start, p)
+    if !ascii_eq_ignore_case(sub_kw, "cmd") {
+        fail Error.new(.InvalidHealthcheck, span, "expected 'NONE' or 'CMD' in HEALTHCHECK, got '${sub_kw}'")
+    }
+    let cmd_start: u64 = skip_hspace_in(b, p, b.len)
+    let cmd_rest: str = slice_str(b, cmd_start, b.len)
+    if cmd_rest.is_empty() {
+        fail Error.new(.InvalidHealthcheck, span, "HEALTHCHECK CMD requires a command")
+    }
+    let cmd: CommandForm = parse_command_form(cmd_rest, Vec.new<Heredoc>(), span, false)?
+    HealthcheckInstr {
+        kind: .Cmd { flags, cmd },
+    }
+}
+
+/// Parse `ONBUILD <Instruction>` recursively.
+priv fn parse_onbuild(
+    args: str,
+    span: Span,
+    args_byte_start: u64,
+    escape: u8,
+    opts: ParseOptions,
+    stage_index: u64,
+) -> OnbuildInstr fails { Error } {
+    let b: [u8] = args
+    let n: u64 = b.len
+    let p: u64 = skip_hspace_in(b, 0u64, n)
+    if p >= n {
+        fail Error.new(.InvalidOnbuild, span, "ONBUILD requires a nested instruction")
+    }
+    let kw_start: u64 = p
+    while p < n && !is_hspace(b[p]) {
+        p += 1u64
+    }
+    let raw_kw: str = slice_str(b, kw_start, p)
+    let kw_upper: str = to_ascii_upper(raw_kw)
+    let inner_arg_start: u64 = skip_hspace_in(b, p, n)
+    let inner_args: str = slice_str(b, inner_arg_start, n)
+    let inner_span: Span = Span.new(
+        span.start_line,
+        span.end_line,
+        args_byte_start + kw_start,
+        span.byte_end,
+    )
+    let inner_ins: Instruction = parse_statement(
+        move kw_upper,
+        move raw_kw,
+        move inner_args,
+        Vec.new<Heredoc>(),
+        inner_span,
+        args_byte_start + inner_arg_start,
+        escape,
+        opts,
+        true,
+        stage_index,
+    )?
+    OnbuildInstr {
+        instruction: std.Box.new(move inner_ins),
+    }
+}

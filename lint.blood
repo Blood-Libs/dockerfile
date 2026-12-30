@@ -1,0 +1,538 @@
+/// Built-in Dockerfile / Containerfile security and best-practice linter (Hadolint & BuildKit inspired).
+/// Implements DL3000, DL3002, DL3004, DL3006, DL3020, DL3025, DL4000, DL4005, BL001, BL002, and BL003.
+namespace dockerfile
+
+/// Severity level of a linter finding.
+@derive(Copy, Eq, Show)
+pub enum Severity {
+    Error,
+    Warning,
+    Info,
+    Style,
+}
+
+/// Convert `Severity` to its lowercase string label (`"error"`, `"warning"`, `"info"`, `"style"`).
+pub fn Severity.as_str(s: Severity) -> str {
+    match s {
+        .Error => "error",
+        .Warning => "warning",
+        .Info => "info",
+        .Style => "style",
+    }
+}
+
+/// One structured linter diagnostic with Hadolint / BuildKit-style rule code and exact source `Span`.
+@derive(Eq, Show)
+pub struct LintDiagnostic {
+    pub code: str,
+    pub severity: Severity,
+    pub message: str,
+    pub span: Span,
+    pub stage_index: Option<u64>,
+}
+
+/// Linter configuration (e.g. rule codes to ignore).
+@derive(Eq, Show)
+pub struct LintOptions {
+    pub ignore_codes: Vec<str>,
+    pub honor_check_directive: bool,
+}
+
+/// Default linter options: all rules enabled, honoring `# check=skip=...` parser directives.
+pub fn LintOptions.default() -> LintOptions {
+    LintOptions {
+        ignore_codes: Vec.new<str>(),
+        honor_check_directive: true,
+    }
+}
+
+/// Lint `df` using default options.
+pub fn lint(df: Dockerfile) -> Vec<LintDiagnostic> {
+    lint_with(df, LintOptions.default())
+}
+
+/// Convenience method: `df.lint()`.
+pub fn Dockerfile.lint(df: Dockerfile) -> Vec<LintDiagnostic> {
+    lint(df)
+}
+
+/// Extract ignored rule codes from `# check=skip=DL3006,DL3025;...` directive if present.
+priv fn extract_check_skips(check_opt: Option<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let check_val: str = check_opt ?? return out
+    let parts: Vec<str> = check_val.split(";")
+    for i in 0u64..parts.len() {
+        let part: str = trim_hspace(parts[i])
+        let lower: str = to_ascii_lower(part)
+        if lower.starts_with("skip=") {
+            let pb: [u8] = part
+            let rhs: str = slice_str(pb, 5u64, pb.len)
+            let codes: Vec<str> = rhs.split(",")
+            for j in 0u64..codes.len() {
+                let code: str = to_ascii_upper(trim_hspace(codes[j]))
+                if !code.is_empty() {
+                    out.push(code)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Return `true` if `code` is ignored via `opts` or `# check=skip=...`.
+priv fn is_rule_ignored(code: str, opts: LintOptions, directive_skips: Vec<str>) -> bool {
+    for i in 0u64..opts.ignore_codes.len() {
+        if ascii_eq_ignore_case(opts.ignore_codes[i], code) {
+            return true
+        }
+    }
+    for i in 0u64..directive_skips.len() {
+        let sk: str = directive_skips[i]
+        if sk == "ALL" || ascii_eq_ignore_case(sk, code) {
+            return true
+        }
+    }
+    false
+}
+
+/// Push a diagnostic unless its rule code is ignored.
+priv fn emit_diag(
+    mut diags: Vec<LintDiagnostic>,
+    opts: LintOptions,
+    skips: Vec<str>,
+    code: str,
+    severity: Severity,
+    message: str,
+    span: Span,
+    stage_index: Option<u64>,
+) {
+    if !is_rule_ignored(code, opts, skips) {
+        diags.push(LintDiagnostic {
+            code: code.clone(),
+            severity,
+            message: message.clone(),
+            span,
+            stage_index,
+        })
+    }
+}
+
+/// Test whether `src_path` is a remote URL (`http://`, `https://`, `git://`, `git@`) or tar/compressed archive
+/// where `ADD` provides legitimate extra behavior over `COPY`.
+priv fn is_add_justified_source(src_path: str) -> bool {
+    let lower: str = to_ascii_lower(src_path)
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("git://")
+        || lower.starts_with("git@")
+    {
+        return true
+    }
+    lower.ends_with(".tar")
+        || lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".tar.bz2")
+        || lower.ends_with(".tbz2")
+        || lower.ends_with(".tbz")
+        || lower.ends_with(".tar.xz")
+        || lower.ends_with(".txz")
+        || lower.ends_with(".tar.zst")
+        || lower.ends_with(".tzst")
+        || lower.ends_with(".tar.lz")
+}
+
+/// Return `true` if `path` is an absolute POSIX path (`/...`), variable-rooted (`$...`), or Windows drive path (`C:\...` / `C:/...`).
+priv fn is_absolute_workdir(path: str) -> bool {
+    let b: [u8] = path
+    if b.len == 0u64 { return false }
+    // POSIX absolute `/` or variable `$VAR` or quoted `"/..."`
+    if b[0u64] == 47u8 || b[0u64] == 36u8 { return true }
+    if b[0u64] == 34u8 && b.len >= 2u64 && (b[1u64] == 47u8 || b[1u64] == 36u8) { return true }
+    // Windows drive letter `C:\` or `C:/`
+    if b.len >= 3u64 && is_ascii_alpha(b[0u64]) && b[1u64] == 58u8 && (b[2u64] == 92u8 || b[2u64] == 47u8) {
+        return true
+    }
+    false
+}
+
+/// Test whether byte `b` separates shell command tokens (for accurate `sudo` detection without false positives).
+@inline
+priv fn is_shell_delim(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 59u8 || b == 38u8 || b == 124u8 || b == 40u8 || b == 41u8
+}
+
+/// Return `true` if `text` invokes `sudo` as a standalone command token.
+priv fn contains_sudo_command(text: str) -> bool {
+    let b: [u8] = text
+    let n: u64 = b.len
+    if n < 4u64 { return false }
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let left_ok: bool = i == 0u64 || is_shell_delim(b[i - 1u64])
+        if left_ok
+            && b[i] == 115u8
+            && b[i + 1u64] == 117u8
+            && b[i + 2u64] == 100u8
+            && b[i + 3u64] == 111u8
+        {
+            let right_ok: bool = (i + 4u64 == n) || is_shell_delim(b[i + 4u64])
+            if right_ok {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Return `true` if a `CommandForm` invokes `sudo`.
+priv fn cmd_uses_sudo(cmd: CommandForm) -> bool {
+    match cmd {
+        .Shell { raw } => contains_sudo_command(raw),
+        .Exec { args } => {
+            if args.is_empty() { return false }
+            let first: str = args[0u64]
+            if first == "sudo" || first.ends_with("/sudo") {
+                return true
+            }
+            // Also inspect shell `-c "<script>"` invocations
+            if args.len() >= 3u64 && args[1u64] == "-c" {
+                return contains_sudo_command(args[2u64])
+            }
+            false
+        }
+        .Heredoc { command, heredocs } => {
+            if contains_sudo_command(command) { return true }
+            for i in 0u64..heredocs.len() {
+                if contains_sudo_command(heredocs[i].content) { return true }
+            }
+            false
+        }
+    }
+}
+
+/// Return `true` if `text` attempts to symlink `/bin/sh` (`ln ... /bin/sh`) instead of using `SHELL` (DL4005).
+priv fn text_symlinks_bin_sh(text: str) -> bool {
+    text.contains("ln ") && text.contains("/bin/sh")
+}
+
+/// Return `true` if a `CommandForm` triggers DL4005 (symlinking `/bin/sh`).
+priv fn cmd_triggers_dl4005(cmd: CommandForm) -> bool {
+    match cmd {
+        .Shell { raw } => text_symlinks_bin_sh(raw),
+        .Exec { args } => {
+            if args.len() >= 2u64 && (args[0u64] == "ln" || args[0u64] == "/bin/ln") {
+                for i in 1u64..args.len() {
+                    if args[i] == "/bin/sh" { return true }
+                }
+            }
+            if args.len() >= 3u64 && args[1u64] == "-c" {
+                return text_symlinks_bin_sh(args[2u64])
+            }
+            false
+        }
+        .Heredoc { command, heredocs } => {
+            if text_symlinks_bin_sh(command) { return true }
+            for i in 0u64..heredocs.len() {
+                if text_symlinks_bin_sh(heredocs[i].content) { return true }
+            }
+            false
+        }
+    }
+}
+
+/// Return `true` if an `ENV`/`ARG` key name indicates a sensitive credential/secret (BL001).
+priv fn is_suspicious_secret_key(key: str) -> bool {
+    let up: str = to_ascii_upper(key)
+    up.contains("PASSWORD")
+        || up.contains("PASSWD")
+        || up.contains("SECRET")
+        || up.contains("TOKEN")
+        || up.contains("API_KEY")
+        || up.contains("APIKEY")
+        || up.contains("PRIVATE_KEY")
+        || up.contains("ACCESS_KEY")
+        || up.contains("AUTH_KEY")
+        || up.contains("CREDENTIAL")
+}
+
+/// Return `true` if `val` looks like a concrete hardcoded value (non-empty and not purely a `$VAR` reference).
+priv fn is_hardcoded_secret_value(val: str) -> bool {
+    let t: str = trim_hspace(val)
+    if t.is_empty() { return false }
+    let b: [u8] = t
+    if b[0u64] == 36u8 { return false }
+    true
+}
+
+/// Lint `df` with custom `LintOptions`.
+pub fn lint_with(df: Dockerfile, opts: LintOptions) -> Vec<LintDiagnostic> {
+    let diags: Vec<LintDiagnostic> = Vec.new<LintDiagnostic>()
+    let skips: Vec<str> = if opts.honor_check_directive {
+        extract_check_skips(df.directives.check)
+    } else {
+        Vec.new<str>()
+    }
+
+    let graph: StageGraph = df.stage_graph()
+    let genv: VarEnv = global_arg_env(df, VarEnv.new())
+    let esc: u8 = df.directives.escape
+
+    // BL003: duplicate stage names
+    for i in 0u64..graph.duplicate_names.len() {
+        let dup: DuplicateStageName = graph.duplicate_names[i]
+        emit_diag(
+            mut diags,
+            opts,
+            skips,
+            "BL003",
+            .Error,
+            "duplicate stage name '${dup.name}' (already defined by stage ${dup.first_stage})",
+            dup.span,
+            .Some(dup.duplicate_stage),
+        )
+    }
+
+    // BL002: `--from` pointing to nonexistent stage
+    for i in 0u64..graph.unresolved_refs.len() {
+        let ur: UnresolvedStageRef = graph.unresolved_refs[i]
+        emit_diag(
+            mut diags,
+            opts,
+            skips,
+            "BL002",
+            .Error,
+            "COPY --from=${ur.reference} references nonexistent stage",
+            ur.span,
+            .Some(ur.stage_index),
+        )
+    }
+
+    // Check global ARGs before first FROM for BL001
+    for i in 0u64..df.global_args.len() {
+        let a: ArgDecl = df.global_args[i]
+        if a.default_value is .Some(val) {
+            if is_suspicious_secret_key(a.name) && is_hardcoded_secret_value(val) {
+                emit_diag(
+                    mut diags,
+                    opts,
+                    skips,
+                    "BL001",
+                    .Warning,
+                    "potential hardcoded secret in global ARG '${a.name}'",
+                    a.span,
+                    .None,
+                )
+            }
+        }
+    }
+
+    // Inspect each stage and its instructions.
+    for s_idx in 0u64..graph.stages.len() {
+        let st: Stage = graph.stages[s_idx]
+        let last_user_name: Option<str> = .None
+        let last_user_span: Span = st.span
+
+        for j in 0u64..st.instructions.len() {
+            let ins: Instruction = st.instructions[j]
+            match ins.kind {
+                .From(f) => {
+                    // DL3006: untagged or `:latest` base image (skip `scratch` and stage parents)
+                    let is_stage_parent: bool = st.parent is .Stage(_)
+                    if !is_stage_parent {
+                        let resolved_raw: str = expand_word_with_escape(f.image_raw, genv, esc)
+                        let resolved_img: ImageRef = ImageRef.parse(resolved_raw)
+                        if !resolved_img.is_scratch() {
+                            let is_untagged: bool = resolved_img.tag.is_none() && resolved_img.digest.is_none()
+                            let is_latest: bool = match resolved_img.tag {
+                                .Some(t) => ascii_eq_ignore_case(t, "latest"),
+                                .None => false,
+                            }
+                            if is_untagged || is_latest {
+                                emit_diag(
+                                    mut diags,
+                                    opts,
+                                    skips,
+                                    "DL3006",
+                                    .Warning,
+                                    "always tag the version of an image explicitly (avoid untagged or ':latest' in FROM '${f.image_raw}')",
+                                    ins.span,
+                                    .Some(s_idx),
+                                )
+                            }
+                        }
+                    }
+                }
+                .User(u) => {
+                    last_user_name = .Some(u.user.clone())
+                    last_user_span = ins.span
+                }
+                .Add(a) => {
+                    // DL3020: Use COPY instead of ADD for local files and folders
+                    let justified: bool = for k in 0u64..a.sources.len() {
+                        if is_add_justified_source(a.sources[k]) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !justified {
+                        emit_diag(
+                            mut diags,
+                            opts,
+                            skips,
+                            "DL3020",
+                            .Error,
+                            "use COPY instead of ADD for local files and folders",
+                            ins.span,
+                            .Some(s_idx),
+                        )
+                    }
+                }
+                .Workdir(w) => {
+                    // DL3000: Use absolute WORKDIR
+                    if !is_absolute_workdir(w.path) {
+                        emit_diag(
+                            mut diags,
+                            opts,
+                            skips,
+                            "DL3000",
+                            .Error,
+                            "use absolute WORKDIR path instead of relative '${w.path}'",
+                            ins.span,
+                            .Some(s_idx),
+                        )
+                    }
+                }
+                .Run(r) => {
+                    // DL3004: Do not use sudo
+                    if cmd_uses_sudo(r.cmd) {
+                        emit_diag(
+                            mut diags,
+                            opts,
+                            skips,
+                            "DL3004",
+                            .Error,
+                            "do not use sudo in RUN; use USER or run build steps directly",
+                            ins.span,
+                            .Some(s_idx),
+                        )
+                    }
+                    // DL4005: Use SHELL to change the default shell
+                    if cmd_triggers_dl4005(r.cmd) {
+                        emit_diag(
+                            mut diags,
+                            opts,
+                            skips,
+                            "DL4005",
+                            .Warning,
+                            "use SHELL to change the default shell instead of symlinking /bin/sh",
+                            ins.span,
+                            .Some(s_idx),
+                        )
+                    }
+                }
+                .Maintainer(_) => {
+                    // DL4000: MAINTAINER is deprecated
+                    emit_diag(
+                        mut diags,
+                        opts,
+                        skips,
+                        "DL4000",
+                        .Error,
+                        "MAINTAINER is deprecated; use LABEL org.opencontainers.image.authors=... instead",
+                        ins.span,
+                        .Some(s_idx),
+                    )
+                }
+                .Cmd(c) => {
+                    // DL3025: Use JSON exec array notation for CMD
+                    if c.cmd is .Shell { .. } {
+                        emit_diag(
+                            mut diags,
+                            opts,
+                            skips,
+                            "DL3025",
+                            .Warning,
+                            "use JSON array exec form for CMD arguments",
+                            ins.span,
+                            .Some(s_idx),
+                        )
+                    }
+                }
+                .Entrypoint(ep) => {
+                    // DL3025: Use JSON exec array notation for ENTRYPOINT
+                    if ep.cmd is .Shell { .. } {
+                        emit_diag(
+                            mut diags,
+                            opts,
+                            skips,
+                            "DL3025",
+                            .Warning,
+                            "use JSON array exec form for ENTRYPOINT arguments",
+                            ins.span,
+                            .Some(s_idx),
+                        )
+                    }
+                }
+                .Env(e) => {
+                    // BL001: Potential hardcoded secret in ENV
+                    for k in 0u64..e.vars.len() {
+                        let kv: KeyValue = e.vars[k]
+                        if is_suspicious_secret_key(kv.key) && is_hardcoded_secret_value(kv.value) {
+                            emit_diag(
+                                mut diags,
+                                opts,
+                                skips,
+                                "BL001",
+                                .Warning,
+                                "potential hardcoded secret in ENV '${kv.key}'",
+                                kv.span,
+                                .Some(s_idx),
+                            )
+                        }
+                    }
+                }
+                .Arg(a) => {
+                    // BL001: Potential hardcoded secret in stage ARG default
+                    for k in 0u64..a.args.len() {
+                        let decl: ArgDecl = a.args[k]
+                        if decl.default_value is .Some(val) {
+                            if is_suspicious_secret_key(decl.name) && is_hardcoded_secret_value(val) {
+                                emit_diag(
+                                    mut diags,
+                                    opts,
+                                    skips,
+                                    "BL001",
+                                    .Warning,
+                                    "potential hardcoded secret in ARG '${decl.name}'",
+                                    decl.span,
+                                    .Some(s_idx),
+                                )
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // DL3002: Last USER should not be root (or UID 0)
+        if last_user_name is .Some(uname) {
+            if ascii_eq_ignore_case(uname, "root") || uname == "0" {
+                emit_diag(
+                    mut diags,
+                    opts,
+                    skips,
+                    "DL3002",
+                    .Warning,
+                    "last USER should not be root",
+                    last_user_span,
+                    .Some(s_idx),
+                )
+            }
+        }
+    }
+
+    diags
+}

@@ -1,0 +1,9 @@
+/// Pure Blood Dockerfile / Containerfile parser, AST, BuildKit heredocs, multi-stage build graph,
+/// POSIX variable expansion, security/best-practice linter, formatter, and JSON exporter.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, 100% freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "dockerfile"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

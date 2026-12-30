@@ -1,0 +1,402 @@
+/// Multi-stage build graph extraction, dependency tracking (`FROM <stage>` and `COPY --from=<stage|index>`),
+/// cycle detection, invalid `--from` detection, and deterministic topological build ordering.
+namespace dockerfile
+
+/// Direct or root parent of a build stage.
+@derive(Eq, Show)
+pub enum StageParent {
+    /// Special empty `scratch` base image.
+    Scratch,
+    /// Reference to another stage in the same Dockerfile (0-based stage index).
+    Stage(u64),
+    /// External OCI image reference.
+    Image(ImageRef),
+}
+
+/// Origin of a dependency edge between two build stages.
+@derive(Copy, Eq, Show)
+pub enum DependencyKind {
+    FromBase,
+    CopyFrom,
+}
+
+/// A directed dependency from one stage to another stage (`target_stage` must be built first).
+@derive(Eq, Show)
+pub struct StageDependency {
+    pub target_stage: u64,
+    pub target_name: Option<str>,
+    pub kind: DependencyKind,
+    pub span: Span,
+}
+
+/// An invalid `COPY --from=<ref>` reference that targets a nonexistent stage index or stage alias.
+@derive(Eq, Show)
+pub struct UnresolvedStageRef {
+    pub reference: str,
+    pub stage_index: u64,
+    pub span: Span,
+}
+
+/// A duplicate stage alias (`FROM ... AS <name>`) record.
+@derive(Eq, Show)
+pub struct DuplicateStageName {
+    pub name: str,
+    pub first_stage: u64,
+    pub duplicate_stage: u64,
+    pub span: Span,
+}
+
+/// A single build stage beginning with a `FROM` instruction and continuing until the next `FROM`.
+@derive(Eq, Show)
+pub struct Stage {
+    pub index: u64,
+    pub name: Option<str>,
+    pub from_image: ImageRef,
+    pub from_raw: str,
+    pub platform: Option<str>,
+    pub parent: StageParent,
+    pub root: StageParent,
+    pub instructions: Vec<Instruction>,
+    pub dependencies: Vec<StageDependency>,
+    pub external_copy_refs: Vec<str>,
+    pub span: Span,
+}
+
+/// Complete multi-stage dependency graph extracted from a `Dockerfile`.
+@derive(Eq, Show)
+pub struct StageGraph {
+    pub global_args: Vec<ArgDecl>,
+    pub stages: Vec<Stage>,
+    pub unresolved_refs: Vec<UnresolvedStageRef>,
+    pub duplicate_names: Vec<DuplicateStageName>,
+}
+
+/// Parse an unsigned decimal integer stage index if `s` consists exclusively of ASCII digits.
+priv fn parse_stage_index_str(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.len == 0u64 || b.len > 18u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..b.len {
+        if !is_ascii_digit(b[i]) { return .None }
+        acc = acc * 10u64 + (b[i] - 48u8).to_u64()
+    }
+    .Some(acc)
+}
+
+/// Return `true` if `ref_str` looks like an external OCI image reference or variable rather than a bare stage alias.
+priv fn looks_like_external_image_ref(ref_str: str) -> bool {
+    let b: [u8] = ref_str
+    for i in 0u64..b.len {
+        let c: u8 = b[i]
+        if c == 58u8 || c == 47u8 || c == 64u8 || c == 46u8 || c == 36u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Build the full `StageGraph` for `df`, separating `global_args` from stages `0..N` and resolving
+/// all `FROM <stage>` and `COPY --from=<stage|index>` dependencies.
+pub fn Dockerfile.stage_graph(df: Dockerfile) -> StageGraph {
+    let stages: Vec<Stage> = Vec.new<Stage>()
+    let name_to_idx: std.SecureMap<str, u64> = std.SecureMap.with_key(df_sip_key())
+    let duplicate_names: Vec<DuplicateStageName> = Vec.new<DuplicateStageName>()
+    let unresolved_refs: Vec<UnresolvedStageRef> = Vec.new<UnresolvedStageRef>()
+
+    // Pass 1: Partition instructions into stages starting at each `FROM` and index stage names.
+    for i in 0u64..df.instructions.len() {
+        let ins: Instruction = df.instructions[i]
+        match ins.kind {
+            .From(f) => {
+                let stage_idx: u64 = stages.len()
+                let lower_name: Option<str> = match f.alias {
+                    .Some(al) => {
+                        let ln: str = to_ascii_lower(al)
+                        if name_to_idx.get_cloned_str(ln) is .Some(prev_idx) {
+                            duplicate_names.push(DuplicateStageName {
+                                name: ln.clone(),
+                                first_stage: prev_idx,
+                                duplicate_stage: stage_idx,
+                                span: ins.span,
+                            })
+                        } else {
+                            name_to_idx.insert(ln.clone(), stage_idx)
+                        }
+                        .Some(ln)
+                    }
+                    .None => .None,
+                }
+                let platform: Option<str> = find_flag_value(f.flags, "platform")
+                let stage_ins: Vec<Instruction> = Vec.new<Instruction>()
+                stage_ins.push(ins.clone())
+                stages.push(Stage {
+                    index: stage_idx,
+                    name: lower_name,
+                    from_image: f.image.clone(),
+                    from_raw: f.image_raw.clone(),
+                    platform,
+                    parent: .Image(f.image.clone()),
+                    root: .Image(f.image.clone()),
+                    instructions: stage_ins,
+                    dependencies: Vec.new<StageDependency>(),
+                    external_copy_refs: Vec.new<str>(),
+                    span: ins.span,
+                })
+            }
+            _ => {
+                if stages.len() > 0u64 {
+                    let last_idx: u64 = stages.len() - 1u64
+                    let st: Stage = stages[last_idx].clone()
+                    st.instructions.push(ins.clone())
+                    st.span = Span.merge(st.span, ins.span)
+                    stages[last_idx] = st
+                }
+            }
+        }
+    }
+
+    let num_stages: u64 = stages.len()
+
+    // Pass 2: Resolve `FROM` parents and `COPY --from` dependencies across all stages.
+    for s_idx in 0u64..num_stages {
+        let st: Stage = stages[s_idx].clone()
+        // Resolve `FROM` parent
+        let from_span: Span = if st.instructions.len() > 0u64 { st.instructions[0u64].span } else { st.span }
+        if st.from_image.is_scratch() {
+            st.parent = .Scratch
+        } else if st.from_image.registry.is_none()
+            && st.from_image.tag.is_none()
+            && st.from_image.digest.is_none()
+        {
+            let lower_repo: str = to_ascii_lower(st.from_image.repository)
+            if name_to_idx.get_cloned_str(lower_repo) is .Some(target_idx) {
+                st.parent = .Stage(target_idx)
+                st.dependencies.push(StageDependency {
+                    target_stage: target_idx,
+                    target_name: .Some(lower_repo),
+                    kind: .FromBase,
+                    span: from_span,
+                })
+            } else {
+                st.parent = .Image(st.from_image.clone())
+            }
+        } else {
+            st.parent = .Image(st.from_image.clone())
+        }
+
+        // Resolve `COPY --from=<stage|index>` references inside this stage.
+        for j in 0u64..st.instructions.len() {
+            let ins: Instruction = st.instructions[j]
+            match ins.kind {
+                .Copy(c) => {
+                    if find_flag_value(c.flags, "from") is .Some(from_ref) {
+                        if parse_stage_index_str(from_ref) is .Some(ref_idx) {
+                            if ref_idx < num_stages {
+                                st.dependencies.push(StageDependency {
+                                    target_stage: ref_idx,
+                                    target_name: .None,
+                                    kind: .CopyFrom,
+                                    span: ins.span,
+                                })
+                            } else {
+                                unresolved_refs.push(UnresolvedStageRef {
+                                    reference: from_ref,
+                                    stage_index: s_idx,
+                                    span: ins.span,
+                                })
+                            }
+                        } else {
+                            let lower_ref: str = to_ascii_lower(from_ref)
+                            if name_to_idx.get_cloned_str(lower_ref) is .Some(ref_idx) {
+                                st.dependencies.push(StageDependency {
+                                    target_stage: ref_idx,
+                                    target_name: .Some(lower_ref),
+                                    kind: .CopyFrom,
+                                    span: ins.span,
+                                })
+                            } else if looks_like_external_image_ref(from_ref) {
+                                st.external_copy_refs.push(from_ref)
+                            } else {
+                                unresolved_refs.push(UnresolvedStageRef {
+                                    reference: from_ref,
+                                    stage_index: s_idx,
+                                    span: ins.span,
+                                })
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        stages[s_idx] = st
+    }
+
+    // Pass 3: Resolve transitive `root` base image for each stage (bounded against cycles).
+    for s_idx in 0u64..num_stages {
+        let cur_parent: StageParent = stages[s_idx].parent.clone()
+        let hops: u64 = 0u64
+        while hops < num_stages {
+            match cur_parent {
+                .Stage(p_idx) => {
+                    if p_idx < num_stages {
+                        cur_parent = stages[p_idx].parent.clone()
+                        hops += 1u64
+                    } else {
+                        break
+                    }
+                }
+                _ => break,
+            }
+        }
+        let st: Stage = stages[s_idx].clone()
+        st.root = cur_parent
+        stages[s_idx] = st
+    }
+
+    StageGraph {
+        global_args: df.global_args.clone(),
+        stages,
+        unresolved_refs,
+        duplicate_names,
+    }
+}
+
+/// Convenience method: return all build stages (`0..N`) of `df`.
+pub fn Dockerfile.stages(df: Dockerfile) -> Vec<Stage> {
+    let graph: StageGraph = df.stage_graph()
+    graph.stages
+}
+
+/// Look up a stage by case-insensitive alias name.
+pub fn StageGraph.get_by_name(g: StageGraph, name: str) -> Option<Stage> {
+    let target: str = to_ascii_lower(name)
+    for i in 0u64..g.stages.len() {
+        let st: Stage = g.stages[i]
+        if st.name is .Some(n) {
+            if n == target {
+                return .Some(st.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Look up a stage by either decimal integer index (`"0"`, `"1"`) or alias name (`"builder"`).
+pub fn StageGraph.get(g: StageGraph, ref_str: str) -> Option<Stage> {
+    if parse_stage_index_str(ref_str) is .Some(idx) {
+        if idx < g.stages.len() {
+            return .Some(g.stages[idx].clone())
+        }
+        return .None
+    }
+    g.get_by_name(ref_str)
+}
+
+/// Validate stage references and acyclicity, failing with `ErrorKind.InvalidStageRef` or `ErrorKind.StageCycle`.
+pub fn StageGraph.validate(g: StageGraph) fails { Error } {
+    let _order: Vec<u64> = g.topological_order()?
+}
+
+/// Compute a deterministic topological build order of stage indices (dependencies before dependents)
+/// using Kahn's algorithm. Fails with `ErrorKind.InvalidStageRef` on invalid `--from` references or
+/// `ErrorKind.StageCycle` on direct/indirect dependency cycles.
+pub fn StageGraph.topological_order(g: StageGraph) -> Vec<u64> fails { Error } {
+    if !g.unresolved_refs.is_empty() {
+        let bad: UnresolvedStageRef = g.unresolved_refs[0u64]
+        fail Error.new(
+            .InvalidStageRef,
+            bad.span,
+            "stage ${bad.stage_index} references nonexistent stage '--from=${bad.reference}'",
+        )
+    }
+
+    let n: u64 = g.stages.len()
+    if n == 0u64 {
+        return Vec.new<u64>()
+    }
+
+    // Build deduplicated adjacency lists (`dep -> dependent`) and in-degrees.
+    let in_deg: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let adj: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
+    for _ in 0u64..n {
+        adj.push(Vec.new<u64>())
+    }
+
+    for s_idx in 0u64..n {
+        let st: Stage = g.stages[s_idx]
+        for d_idx in 0u64..st.dependencies.len() {
+            let dep: StageDependency = st.dependencies[d_idx]
+            let target: u64 = dep.target_stage
+            if target >= n {
+                fail Error.new(
+                    .InvalidStageRef,
+                    dep.span,
+                    "stage ${s_idx} references out-of-range stage ${target}",
+                )
+            }
+            if target == s_idx {
+                fail Error.new(
+                    .StageCycle,
+                    dep.span,
+                    "stage ${s_idx} has a cyclic self-dependency",
+                )
+            }
+            // Deduplicate edge `target -> s_idx`.
+            let list: Vec<u64> = adj[target].clone()
+            let already: bool = for k in 0u64..list.len() {
+                if list[k] == s_idx {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !already {
+                list.push(s_idx)
+                adj[target] = list
+                let deg: u64 = in_deg[s_idx] + 1u64
+                in_deg[s_idx] = deg
+            }
+        }
+    }
+
+    // Deterministic Kahn's topological sort (lowest ready stage index first).
+    let visited: Vec<bool> = Vec.filled<bool>(n, false)
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+
+    for _ in 0u64..n {
+        let next_node: u64 = n
+        for cand in 0u64..n {
+            if !visited[cand] && in_deg[cand] == 0u64 {
+                next_node = cand
+                break
+            }
+        }
+        if next_node == n {
+            // Find first remaining cyclic stage for exact error span.
+            let cyc_idx: u64 = 0u64
+            for cand in 0u64..n {
+                if !visited[cand] {
+                    cyc_idx = cand
+                    break
+                }
+            }
+            fail Error.new(
+                .StageCycle,
+                g.stages[cyc_idx].span,
+                "cyclic multi-stage dependency detected involving stage ${cyc_idx}",
+            )
+        }
+        visited[next_node] = true
+        order.push(next_node)
+        let outs: Vec<u64> = adj[next_node]
+        for k in 0u64..outs.len() {
+            let dst: u64 = outs[k]
+            let ndeg: u64 = in_deg[dst] - 1u64
+            in_deg[dst] = ndeg
+        }
+    }
+
+    order
+}

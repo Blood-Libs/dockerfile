@@ -1,0 +1,613 @@
+/// Comprehensive parser tests covering all 18 Dockerfile / Containerfile instructions,
+/// ported `HewlettPackard/dockerfile-parser-rs` cases, BuildKit parser directives (`# syntax=`, `# escape=\``),
+/// UTF-8 BOM, CRLF, line continuations with inline comments, BuildKit heredocs (`<<EOF`, `<<-EOF`,
+/// `<<"EOF"`, `<<'EOF'`, multiple heredocs), OCI `ImageRef`, and exact error spans.
+namespace dockerfile
+
+priv fn assert_parse_err_kind(input: str, expected: ErrorKind) {
+    let ok: bool = try {
+        let _df: Dockerfile = parse(input)?
+        false
+    } catch {
+        Error { kind, .. } => kind == expected
+    }
+    assert ok
+}
+
+priv fn fail_test_from() -> FromInstr {
+    FromInstr {
+        flags: Vec.new<Flag>(),
+        image_raw: "",
+        image: ImageRef.parse(""),
+        alias: .None,
+        stage_index: 999u64,
+    }
+}
+
+priv fn fail_test_run() -> RunInstr {
+    RunInstr {
+        flags: Vec.new<Flag>(),
+        cmd: .Shell { raw: "" },
+    }
+}
+
+test "upstream: parse_basic with exact spans" {
+    let src: str = "\n    FROM alpine:3.10\n\n    RUN apk add --no-cache curl\n  "
+    let df: Dockerfile = parse(src)?
+    assert df.instructions.len() == 2u64
+
+    let ins0: Instruction = df.instructions[0u64]
+    assert ins0.span == Span.new(2u64, 2u64, 5u64, 21u64)
+    let f: FromInstr = ins0.as_from() ?? fail_test_from()
+    assert f.image_raw == "alpine:3.10"
+    assert f.image == ImageRef {
+        registry: .None,
+        repository: "alpine",
+        tag: .Some("3.10"),
+        digest: .None,
+    }
+    assert f.stage_index == 0u64
+    assert f.alias.is_none()
+    assert f.flags.is_empty()
+
+    let ins1: Instruction = df.instructions[1u64]
+    assert ins1.span.start_line == 4u64
+    assert ins1.span.end_line == 4u64
+    let r: RunInstr = ins1.as_run() ?? fail_test_run()
+    assert r.cmd.as_shell() == .Some("apk add --no-cache curl")
+}
+
+test "upstream: parse_multiline_shell and multiline_exec" {
+    let df1: Dockerfile = parse("RUN apk add --no-cache \\\n    curl\n\nRUN foo\n")?
+    assert df1.instructions.len() == 2u64
+    assert df1.instructions[0u64].span.start_line == 1u64
+    assert df1.instructions[0u64].span.end_line == 2u64
+    assert (df1.instructions[0u64].as_run() ?? fail_test_run()).cmd.as_shell() == .Some("apk add --no-cache     curl")
+    assert (df1.instructions[1u64].as_run() ?? fail_test_run()).cmd.as_shell() == .Some("foo")
+
+    let df2: Dockerfile = parse("RUN [\"apk\", \\\n     \"add\", \\\n     \"--no-cache\", \\\n     \"curl\"]\n\nRUN foo\n")?
+    assert df2.instructions.len() == 2u64
+    assert (df2.instructions[0u64].as_run() ?? fail_test_run()).cmd.as_exec() == .Some(["apk", "add", "--no-cache", "curl"])
+    assert (df2.instructions[1u64].as_run() ?? fail_test_run()).cmd.as_shell() == .Some("foo")
+
+    // Trailing horizontal whitespace after `\` continuation
+    let df3: Dockerfile = parse("run echo \\    \t  \t\t\n  \"hello world\"")?
+    assert (df3.instructions[0u64].as_run() ?? fail_test_run()).cmd.as_shell() == .Some("echo   \"hello world\"")
+}
+
+test "upstream: parse_comment including mid-continuation comments and # inside quotes" {
+    let src: str = r#"
+# lorem ipsum
+LABEL foo=bar
+#dolor sit amet
+# consectetur adipiscing elit
+
+LABEL "foo"="bar"
+LABEL "foo=bar"=bar
+LABEL foo="bar\
+          baz"
+
+RUN foo
+
+ENV foo=a \
+  # test comment
+
+
+  bar=b
+
+run [ \
+  "echo", \
+  # hello world
+  "hello", \
+  "world" \
+]
+
+run echo 'hello # world'
+"#
+    let df: Dockerfile = parse(src)?
+    assert df.instructions.len() == 8u64
+    assert df.comments.len() >= 5u64
+
+    // LABEL foo="bar\n          baz"
+    let l3: LabelInstr = df.instructions[3u64].as_label() ?? LabelInstr { labels: Vec.new<KeyValue>(), is_legacy: false }
+    assert l3.labels.len() == 1u64
+    assert l3.labels[0u64].key == "foo"
+    assert l3.labels[0u64].value == "bar          baz"
+
+    // ENV across comment and blank lines
+    let env_ins: EnvInstr = df.instructions[5u64].as_env() ?? EnvInstr { vars: Vec.new<KeyValue>(), is_legacy: false }
+    assert env_ins.vars.len() == 2u64
+    assert env_ins.vars[0u64].key == "foo"
+    assert env_ins.vars[0u64].value == "a"
+    assert env_ins.vars[1u64].key == "bar"
+    assert env_ins.vars[1u64].value == "b"
+
+    // RUN exec array across comment
+    assert (df.instructions[6u64].as_run() ?? fail_test_run()).cmd.as_exec() == .Some(["echo", "hello", "world"])
+
+    // RUN shell with literal `#` inside single quotes
+    assert (df.instructions[7u64].as_run() ?? fail_test_run()).cmd.as_shell() == .Some("echo 'hello # world'")
+}
+
+test "upstream: run_multiline_shell_large with inline and trailing comments" {
+    let src: str = r#"run set -x && \
+    # lorem ipsum
+    echo "hello world" && \
+    # dolor sit amet,
+    # consectetur \
+    # adipiscing elit, \
+    # sed do eiusmod
+    echo foo && \
+    echo 'bar' \
+    && echo baz \
+    # et dolore magna aliqua."#
+    let df: Dockerfile = parse(src)?
+    assert df.instructions.len() == 1u64
+    let sh: str = (df.instructions[0u64].as_run() ?? fail_test_run()).cmd.as_shell() ?? ""
+    assert sh == r#"set -x &&     echo "hello world" &&     echo foo &&     echo 'bar'     && echo baz"#
+}
+
+test "upstream: FROM digest validation, flags, multiline, and errors" {
+    let df: Dockerfile = parse("FROM alpine@sha256:074d3636ebda6dd446d0d00304c4454f468237fdacf08fb0eeac90bdbfa1bac7 as foo\n")?
+    assert df.instructions.len() == 1u64
+    let f: FromInstr = df.instructions[0u64].as_from() ?? fail_test_from()
+    assert f.image == ImageRef {
+        registry: .None,
+        repository: "alpine",
+        tag: .None,
+        digest: .Some("sha256:074d3636ebda6dd446d0d00304c4454f468237fdacf08fb0eeac90bdbfa1bac7"),
+    }
+    assert f.alias == .Some("foo")
+
+    // Tag + digest combined
+    let df_both: Dockerfile = parse("FROM ghcr.io/org/app:1.2.3@sha256:074d3636ebda6dd446d0d00304c4454f468237fdacf08fb0eeac90bdbfa1bac7\n")?
+    let fb: FromInstr = df_both.instructions[0u64].as_from() ?? fail_test_from()
+    assert fb.image.registry == .Some("ghcr.io")
+    assert fb.image.repository == "org/app"
+    assert fb.image.tag == .Some("1.2.3")
+    assert fb.image.digest == .Some("sha256:074d3636ebda6dd446d0d00304c4454f468237fdacf08fb0eeac90bdbfa1bac7")
+
+    // --platform flag
+    let df_plat: Dockerfile = parse("FROM --platform=linux/amd64 alpine:3.10\n")?
+    let fp: FromInstr = df_plat.instructions[0u64].as_from() ?? fail_test_from()
+    assert find_flag_value(fp.flags, "platform") == .Some("linux/amd64")
+
+    // Multiline FROM with inline comments
+    let df_ml: Dockerfile = parse("from \\\n  # foo\n  alpine:3.10 \\\n  # comment\n  as \\\n  test\n")?
+    let fm: FromInstr = df_ml.instructions[0u64].as_from() ?? fail_test_from()
+    assert fm.image_raw == "alpine:3.10"
+    assert fm.alias == .Some("test")
+
+    // Bad digests
+    assert_parse_err_kind("from alpine@sha256:ca5a2eb9b7917e542663152b04c0", .InvalidDigest)
+    assert_parse_err_kind("from alpine@sha257:ca5a2eb9b7917e542663152b04c0ad0572e0522fcf80ff080156377fc08ea8f8", .InvalidDigest)
+    assert_parse_err_kind("from alpine@ca5a2eb9b7917e542663152b04c0ad0572e0522fcf80ff080156377fc08ea8f8", .InvalidDigest)
+
+    // Missing alias & extra tokens
+    assert_parse_err_kind("from alpine:3.10 as", .MissingArgument)
+    assert_parse_err_kind("from alpine:3.10 from example", .InvalidSyntax)
+}
+
+test "upstream: ImageRef.parse all registry/localhost/port/variable forms" {
+    assert ImageRef.parse("alpine:3.10") == ImageRef { registry: .None, repository: "alpine", tag: .Some("3.10"), digest: .None }
+    assert ImageRef.parse("foo/bar") == ImageRef { registry: .None, repository: "foo/bar", tag: .None, digest: .None }
+    assert ImageRef.parse("quay.io/prometheus/node-exporter:v0.18.1") == ImageRef {
+        registry: .Some("quay.io"),
+        repository: "prometheus/node-exporter",
+        tag: .Some("v0.18.1"),
+        digest: .None,
+    }
+    assert ImageRef.parse("localhost/foo/bar:baz") == ImageRef {
+        registry: .Some("localhost"),
+        repository: "foo/bar",
+        tag: .Some("baz"),
+        digest: .None,
+    }
+    assert ImageRef.parse("example.com:1234/foo/bar/baz:qux") == ImageRef {
+        registry: .Some("example.com:1234"),
+        repository: "foo/bar/baz",
+        tag: .Some("qux"),
+        digest: .None,
+    }
+    assert ImageRef.parse(r#"alpine:${TAG:-3.19}"#) == ImageRef {
+        registry: .None,
+        repository: "alpine",
+        tag: .Some(r#"${TAG:-3.19}"#),
+        digest: .None,
+    }
+    assert ImageRef.parse("scratch").is_scratch()
+}
+
+test "upstream: ENV modern k=v, legacy k v, quotes, escapes, multiline, and errors" {
+    let df1: Dockerfile = parse(r#"env foo="123" bar='456' baz=789 empty="#)?
+    let e1: EnvInstr = df1.instructions[0u64].as_env() ?? EnvInstr { vars: Vec.new<KeyValue>(), is_legacy: true }
+    assert !e1.is_legacy
+    assert e1.vars.len() == 4u64
+    assert e1.vars[0u64].key == "foo" && e1.vars[0u64].value == "123"
+    assert e1.vars[1u64].key == "bar" && e1.vars[1u64].value == "456"
+    assert e1.vars[2u64].key == "baz" && e1.vars[2u64].value == "789"
+    assert e1.vars[3u64].key == "empty" && e1.vars[3u64].value == ""
+
+    // Escaped quotes inside double and single quotes
+    let df2: Dockerfile = parse(r#"env foo="bar\"baz" bar='qux\'quux'"#)?
+    let e2: EnvInstr = df2.instructions[0u64].as_env() ?? EnvInstr { vars: Vec.new<KeyValue>(), is_legacy: true }
+    assert e2.vars[0u64].value == "bar\"baz"
+    assert e2.vars[1u64].value == "qux'quux"
+
+    // Legacy single ENV (unquoted multi-word and quoted)
+    let df3: Dockerfile = parse("ENV FOO_BAR \"baz\"\nENV MSG hello world from legacy\n")?
+    let e3a: EnvInstr = df3.instructions[0u64].as_env() ?? EnvInstr { vars: Vec.new<KeyValue>(), is_legacy: false }
+    assert e3a.is_legacy
+    assert e3a.vars[0u64].key == "FOO_BAR" && e3a.vars[0u64].value == "baz"
+    let e3b: EnvInstr = df3.instructions[1u64].as_env() ?? EnvInstr { vars: Vec.new<KeyValue>(), is_legacy: false }
+    assert e3b.is_legacy
+    assert e3b.vars[0u64].key == "MSG" && e3b.vars[0u64].value == "hello world from legacy"
+
+    // Trailing continuation on ENV pairs
+    let df4: Dockerfile = parse("env foo=a \\\n  bar=b \\\n  baz=c \\\n\n")?
+    let e4: EnvInstr = df4.instructions[0u64].as_env() ?? EnvInstr { vars: Vec.new<KeyValue>(), is_legacy: true }
+    assert e4.vars.len() == 3u64
+
+    // Glued trailing chars after closing quote must fail
+    assert_parse_err_kind(r#"env foo="bar"bar"#, .InvalidSyntax)
+    assert_parse_err_kind(r#"env foo='bar'bar"#, .InvalidSyntax)
+}
+
+test "upstream: LABEL single, multi, quoted, legacy, multiline literal newlines, and ambiguous continuation error" {
+    let df1: Dockerfile = parse("label foo=bar baz=\"qux\" \"quux quuz\"=\"corge grault\"\nlabel foo.bar baz\nlabel \"foo.bar\" \"baz qux\"\n")?
+    assert df1.instructions.len() == 3u64
+    let l0: LabelInstr = df1.instructions[0u64].as_label() ?? LabelInstr { labels: Vec.new<KeyValue>(), is_legacy: true }
+    assert !l0.is_legacy
+    assert l0.labels.len() == 3u64
+    assert l0.labels[2u64].key == "quux quuz"
+    assert l0.labels[2u64].value == "corge grault"
+
+    let l1: LabelInstr = df1.instructions[1u64].as_label() ?? LabelInstr { labels: Vec.new<KeyValue>(), is_legacy: false }
+    assert l1.is_legacy && l1.labels[0u64].key == "foo.bar" && l1.labels[0u64].value == "baz"
+
+    let l2: LabelInstr = df1.instructions[2u64].as_label() ?? LabelInstr { labels: Vec.new<KeyValue>(), is_legacy: false }
+    assert l2.is_legacy && l2.labels[0u64].key == "foo.bar" && l2.labels[0u64].value == "baz qux"
+
+    // Multiline quoted LABEL with literal newlines inside quotes (upstream `label_multi_multiline`)
+    let df2: Dockerfile = parse("label foo=bar \\\n  \"lorem ipsum\n  dolor\n  \"=\"sit\n  amet\" \\\n  baz=qux\n")?
+    let lm: LabelInstr = df2.instructions[0u64].as_label() ?? LabelInstr { labels: Vec.new<KeyValue>(), is_legacy: true }
+    assert lm.labels.len() == 3u64
+    assert lm.labels[1u64].key == "lorem ipsum\n  dolor\n  "
+    assert lm.labels[1u64].value == "sit\n  amet"
+    assert lm.labels[2u64].key == "baz" && lm.labels[2u64].value == "qux"
+
+    // Ambiguous continuation merging next instruction into LABEL must error
+    assert_parse_err_kind("LABEL foo=\"bar\\\n  baz\"\\\n\nRUN foo\n", .InvalidSyntax)
+}
+
+test "upstream: ARG single, quoted, multiple on one line, and global vs stage separation" {
+    let src: str = r#"ARG BASE=alpine
+ARG VERSION="3.19" EXTRA='ok' UNSET
+FROM ${BASE}:${VERSION}
+ARG STAGE_ONLY=1
+"#
+    let df: Dockerfile = parse(src)?
+    assert df.global_args.len() == 4u64
+    assert df.global_args[0u64].name == "BASE" && df.global_args[0u64].default_value == .Some("alpine")
+    assert df.global_args[1u64].name == "VERSION" && df.global_args[1u64].default_value == .Some("3.19")
+    assert df.global_args[2u64].name == "EXTRA" && df.global_args[2u64].default_value == .Some("ok")
+    assert df.global_args[3u64].name == "UNSET" && df.global_args[3u64].default_value.is_none()
+    assert df.get_global_arg("STAGE_ONLY").is_none()
+    assert df.get_global_arg("BASE").is_some()
+
+    assert_parse_err_kind(r#"arg foo="bar"bar"#, .InvalidSyntax)
+    assert_parse_err_kind(r#"arg foo='bar'bar"#, .InvalidSyntax)
+}
+
+test "upstream: Dockerfile.test fixture with allow_unknown and strict rejection by default" {
+    let src: str = r#"# foo
+
+arg foo
+
+from foo:443/bar
+from localhost/foo
+from example.com/foo:bar
+from alpine:3.10
+from foo/bar
+from foo/bar:baz
+
+from hello-world:test as foo
+from fooasdf as bar-baz
+run [ "foo", "bar", "echo \"hello $world\"" ]
+run foo bar baz
+
+ARG image=alpine:3.10
+FROM $image
+
+copy --from=foo /foo/bar /foo/baz /qux/
+entrypoint ["foo", "bar", "baz"]
+cmd ["foo", "bar"]
+other foo bar
+"#
+    // Strict mode rejects unknown instruction `other`
+    assert_parse_err_kind(src, .UnknownInstruction)
+
+    // Permissive mode preserves it as InstructionKind.Unknown
+    let df: Dockerfile = parse_with(src, ParseOptions { allow_unknown: true })?
+    assert df.instructions.len() == 17u64
+    let last: Instruction = df.instructions[16u64]
+    assert last.keyword == "OTHER"
+    assert last.kind is .Unknown(_)
+}
+
+test "all 18 standard instructions parsed with flags and exec/shell forms" {
+    let src: str = r#"# syntax=docker/dockerfile:1.7
+ARG BASE_IMG=debian:bookworm-slim
+FROM --platform=linux/amd64 ${BASE_IMG} AS app
+MAINTAINER Legacy Author <legacy@example.com>
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+WORKDIR /srv/app
+ENV APP_MODE=prod LOG_LEVEL="info"
+LABEL org.opencontainers.image.title="demo"
+RUN --mount=type=cache,target=/var/cache/apt --network=none --security=sandbox apt-get update
+COPY --from=0 --chown=1000:1000 --chmod=644 --link --parents --exclude=*.tmp ./a ./b /srv/app/
+COPY ["file with space.txt", "/srv/app/"]
+ADD --keep-git-dir=true --checksum=sha256:074d3636ebda6dd446d0d00304c4454f468237fdacf08fb0eeac90bdbfa1bac7 --chown=app:app --chmod=600 --link --exclude=*.bak https://example.com/app.tar.gz /srv/app/
+EXPOSE 80 443/tcp 53/udp 8000-8010/sctp $EXTRA_PORT
+VOLUME ["/var/log/app", "/var/cache/app"]
+VOLUME /data /cache
+USER appuser:appgroup
+STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --start-interval=2s --retries=3 CMD ["curl", "-f", "http://localhost/health"]
+HEALTHCHECK NONE
+ONBUILD COPY . /srv/app
+ENTRYPOINT ["/srv/app/bin"]
+CMD ["--port", "80"]
+"#
+    let df: Dockerfile = parse(src)?
+    assert df.directives.syntax == .Some("docker/dockerfile:1.7")
+    assert df.directives.escape == 92u8
+    assert df.instructions.len() == 21u64
+
+    // RUN flags
+    let r: RunInstr = df.instructions[7u64].as_run() ?? fail_test_run()
+    assert r.flags.len() == 3u64
+    assert find_flag_value(r.flags, "mount") == .Some("type=cache,target=/var/cache/apt")
+    assert find_flag_value(r.flags, "network") == .Some("none")
+    assert find_flag_value(r.flags, "security") == .Some("sandbox")
+
+    // COPY shell + flags
+    let cp: CopyInstr = df.instructions[8u64].as_copy() ?? CopyInstr { flags: Vec.new<Flag>(), sources: Vec.new<str>(), destination: "", heredocs: Vec.new<Heredoc>(), is_exec_form: false }
+    assert cp.flags.len() == 6u64
+    assert has_flag(cp.flags, "link")
+    assert has_flag(cp.flags, "parents")
+    assert find_flag_value(cp.flags, "exclude") == .Some("*.tmp")
+    assert cp.sources == ["./a", "./b"]
+    assert cp.destination == "/srv/app/"
+    assert !cp.is_exec_form
+
+    // COPY exec JSON form
+    let cp_exec: CopyInstr = df.instructions[9u64].as_copy() ?? CopyInstr { flags: Vec.new<Flag>(), sources: Vec.new<str>(), destination: "", heredocs: Vec.new<Heredoc>(), is_exec_form: false }
+    assert cp_exec.is_exec_form
+    assert cp_exec.sources == ["file with space.txt"]
+    assert cp_exec.destination == "/srv/app/"
+
+    // ADD flags
+    let add_ins: AddInstr = df.instructions[10u64].as_add() ?? AddInstr { flags: Vec.new<Flag>(), sources: Vec.new<str>(), destination: "", heredocs: Vec.new<Heredoc>(), is_exec_form: false }
+    assert add_ins.flags.len() == 6u64
+    assert find_flag_value(add_ins.flags, "keep-git-dir") == .Some("true")
+    assert add_ins.sources == ["https://example.com/app.tar.gz"]
+
+    // EXPOSE ports
+    let exp: ExposeInstr = df.instructions[11u64].as_expose() ?? ExposeInstr { ports: Vec.new<PortSpec>() }
+    assert exp.ports.len() == 5u64
+    assert exp.ports[0u64].port == "80" && exp.ports[0u64].protocol == "tcp"
+    assert exp.ports[2u64].port == "53" && exp.ports[2u64].protocol == "udp"
+    assert exp.ports[3u64].port == "8000-8010" && exp.ports[3u64].protocol == "sctp"
+    assert exp.ports[4u64].port == r#"$EXTRA_PORT"# && exp.ports[4u64].protocol == "tcp"
+
+    // VOLUME exec + shell
+    let v1: VolumeInstr = df.instructions[12u64].as_volume() ?? VolumeInstr { paths: Vec.new<str>(), is_exec_form: false }
+    assert v1.is_exec_form && v1.paths == ["/var/log/app", "/var/cache/app"]
+    let v2: VolumeInstr = df.instructions[13u64].as_volume() ?? VolumeInstr { paths: Vec.new<str>(), is_exec_form: true }
+    assert !v2.is_exec_form && v2.paths == ["/data", "/cache"]
+
+    // USER & STOPSIGNAL
+    let u: UserInstr = df.instructions[14u64].as_user() ?? UserInstr { user: "", group: .None }
+    assert u.user == "appuser" && u.group == .Some("appgroup")
+    let sig: StopsignalInstr = df.instructions[15u64].as_stopsignal() ?? StopsignalInstr { signal: "" }
+    assert sig.signal == "SIGTERM"
+
+    // HEALTHCHECK CMD & NONE
+    let hc1: HealthcheckInstr = df.instructions[16u64].as_healthcheck() ?? HealthcheckInstr { kind: .None }
+    match hc1.kind {
+        .Cmd { flags, cmd } => {
+            assert flags.len() == 5u64
+            assert find_flag_value(flags, "start-interval") == .Some("2s")
+            assert cmd.as_exec() == .Some(["curl", "-f", "http://localhost/health"])
+        }
+        .None => assert false,
+    }
+    let hc2: HealthcheckInstr = df.instructions[17u64].as_healthcheck() ?? HealthcheckInstr { kind: .None }
+    assert hc2.kind == .None
+
+    // ONBUILD nested COPY
+    let ob: OnbuildInstr = df.instructions[18u64].as_onbuild() ?? OnbuildInstr { instruction: std.Box.new(df.instructions[0u64].clone()) }
+    let inner: Instruction = ob.instruction.get()
+    assert inner.keyword == "COPY"
+    let ob_cp: CopyInstr = inner.as_copy() ?? CopyInstr { flags: Vec.new<Flag>(), sources: Vec.new<str>(), destination: "", heredocs: Vec.new<Heredoc>(), is_exec_form: false }
+    assert ob_cp.sources == ["."] && ob_cp.destination == "/srv/app"
+}
+
+test "parser directives: # escape=` Windows Dockerfile, UTF-8 BOM, CRLF, and directive errors" {
+    // UTF-8 BOM + CRLF + # syntax + # escape=`
+    let bom_win: std.bytes.Bytes = std.bytes.Bytes.new()
+    bom_win.push_byte(0xEFu8)
+    bom_win.push_byte(0xBBu8)
+    bom_win.push_byte(0xBFu8)
+    bom_win.push_str("# syntax=docker/dockerfile:1\r\n# escape=`\r\nFROM mcr.microsoft.com/windows/nanoserver:ltsc2022\r\nWORKDIR C:\\app\\bin\r\nRUN powershell -Command `\r\n    # inline windows comment\r\n    Write-Host C:\\Users\\Public\r\n")
+    let src: str = bom_win.to_str() ?? ""
+    let df: Dockerfile = parse(src)?
+    assert df.directives.syntax == .Some("docker/dockerfile:1")
+    assert df.directives.escape == 96u8
+    assert df.instructions.len() == 3u64
+    let wd: WorkdirInstr = df.instructions[1u64].as_workdir() ?? WorkdirInstr { path: "" }
+    assert wd.path == "C:\\app\\bin"
+    let r: RunInstr = df.instructions[2u64].as_run() ?? fail_test_run()
+    assert r.cmd.as_shell() == .Some("powershell -Command     Write-Host C:\\Users\\Public")
+
+    // Directive errors
+    assert_parse_err_kind("# escape=x\nFROM alpine:3.19\n", .InvalidDirective)
+    assert_parse_err_kind("# escape=\\\n# escape=`\nFROM alpine:3.19\n", .InvalidDirective)
+    assert_parse_err_kind("# syntax=\nFROM alpine:3.19\n", .InvalidDirective)
+    assert_parse_err_kind("# syntax=a\n# syntax=b\nFROM alpine:3.19\n", .InvalidDirective)
+}
+
+test "BuildKit heredocs: <<EOF, <<-EOF strip tabs, <<\"EOF\"/<<'EOF' no-expand, and multiple COPY <<A <<B" {
+    let src: str = r#"# syntax=docker/dockerfile:1
+FROM alpine:3.19
+RUN <<EOF
+echo "line 1"
+echo "line 2"
+EOF
+RUN <<-SCRIPT
+	echo "tab stripped"
+    echo "spaces kept"
+	SCRIPT
+RUN <<"RAW"
+echo $HOME
+RAW
+RUN <<-'SINGLE'
+	literal $VAR
+	SINGLE
+COPY --chmod=755 <<A <<B /dest/
+alpha 1
+alpha 2
+A
+beta 1
+B
+RUN echo $((1 << 2)) && cat <<< "here-string" && [ -f /etc/hosts ] && echo ok
+"#
+    let df: Dockerfile = parse(src)?
+    assert df.instructions.len() == 7u64
+
+    // 1. RUN <<EOF
+    let r1: RunInstr = df.instructions[1u64].as_run() ?? fail_test_run()
+    let h1: Vec<Heredoc> = r1.cmd.as_heredocs() ?? Vec.new<Heredoc>()
+    assert h1.len() == 1u64
+    assert h1[0u64].delimiter == "EOF"
+    assert !h1[0u64].chomp
+    assert h1[0u64].expand
+    assert h1[0u64].content == "echo \"line 1\"\necho \"line 2\"\n"
+    assert df.instructions[1u64].span.start_line == 3u64
+    assert df.instructions[1u64].span.end_line == 6u64
+
+    // 2. RUN <<-SCRIPT strips leading tabs only, preserves spaces
+    let r2: RunInstr = df.instructions[2u64].as_run() ?? fail_test_run()
+    let h2: Vec<Heredoc> = r2.cmd.as_heredocs() ?? Vec.new<Heredoc>()
+    assert h2.len() == 1u64
+    assert h2[0u64].chomp
+    assert h2[0u64].expand
+    assert h2[0u64].content == "echo \"tab stripped\"\n    echo \"spaces kept\"\n"
+
+    // 3. RUN <<"RAW" (expand == false)
+    let r3: RunInstr = df.instructions[3u64].as_run() ?? fail_test_run()
+    let h3: Vec<Heredoc> = r3.cmd.as_heredocs() ?? Vec.new<Heredoc>()
+    assert h3.len() == 1u64
+    assert !h3[0u64].chomp && !h3[0u64].expand
+    assert h3[0u64].content == "echo $$HOME\n"
+
+    // 4. RUN <<-'SINGLE' (chomp == true, expand == false)
+    let r4: RunInstr = df.instructions[4u64].as_run() ?? fail_test_run()
+    let h4: Vec<Heredoc> = r4.cmd.as_heredocs() ?? Vec.new<Heredoc>()
+    assert h4.len() == 1u64
+    assert h4[0u64].chomp && !h4[0u64].expand
+    assert h4[0u64].content == "literal $$VAR\n"
+
+    // 5. Multiple heredocs on one COPY line
+    let cp: CopyInstr = df.instructions[5u64].as_copy() ?? CopyInstr { flags: Vec.new<Flag>(), sources: Vec.new<str>(), destination: "", heredocs: Vec.new<Heredoc>(), is_exec_form: false }
+    assert find_flag_value(cp.flags, "chmod") == .Some("755")
+    assert cp.sources == ["<<A", "<<B"]
+    assert cp.destination == "/dest/"
+    assert cp.heredocs.len() == 2u64
+    assert cp.heredocs[0u64].delimiter == "A" && cp.heredocs[0u64].content == "alpha 1\nalpha 2\n"
+    assert cp.heredocs[1u64].delimiter == "B" && cp.heredocs[1u64].content == "beta 1\n"
+
+    // 6. Bit-shift `1 << 2`, here-string `<<<`, and POSIX `[ -f ... ]` must remain plain Shell!
+    let r6: RunInstr = df.instructions[6u64].as_run() ?? fail_test_run()
+    assert r6.cmd.as_shell() == .Some(r#"echo $((1 << 2)) && cat <<< "here-string" && [ -f /etc/hosts ] && echo ok"#)
+
+    // Unterminated heredoc fails with exact ErrorKind and line span
+    let err_span_ok: bool = try {
+        let _bad: Dockerfile = parse("FROM alpine:3.19\nRUN <<EOF\necho oops\n")?
+        false
+    } catch {
+        Error { kind, span, .. } => kind == .UnterminatedHeredoc && span.start_line == 2u64 && span.end_line == 3u64
+    }
+    assert err_span_ok
+}
+
+test "strict syntax errors across EXPOSE, SHELL, HEALTHCHECK, ONBUILD, USER, and flags" {
+    assert_parse_err_kind("EXPOSE 0", .InvalidExpose)
+    assert_parse_err_kind("EXPOSE 70000", .InvalidExpose)
+    assert_parse_err_kind("EXPOSE 80/http", .InvalidExpose)
+    assert_parse_err_kind("SHELL /bin/bash -c", .InvalidExecJson)
+    assert_parse_err_kind("SHELL []", .InvalidExecJson)
+    assert_parse_err_kind("HEALTHCHECK --interval=5s", .InvalidHealthcheck)
+    assert_parse_err_kind("HEALTHCHECK --bogus=1 CMD echo ok", .InvalidFlag)
+    assert_parse_err_kind("ONBUILD FROM alpine:3.19", .InvalidOnbuild)
+    assert_parse_err_kind("ONBUILD ONBUILD RUN echo hi", .InvalidOnbuild)
+    assert_parse_err_kind("ONBUILD MAINTAINER foo", .InvalidOnbuild)
+    assert_parse_err_kind("USER :group", .InvalidSyntax)
+    assert_parse_err_kind("USER user:", .InvalidSyntax)
+    assert_parse_err_kind("COPY onlyone", .MissingArgument)
+    assert_parse_err_kind("COPY --unknown=1 a b", .InvalidFlag)
+    assert_parse_err_kind("STOPSIGNAL SIGTERM SIGKILL", .TooManyArguments)
+    assert_parse_err_kind("RUN [\"unterminated", .InvalidExecJson)
+}
+
+test "edge cases: empty/comment-only files, Windows backslash paths in ENV, multiple RUN heredocs, empty heredoc, Error.format" {
+    // Empty and comment-only files
+    let empty_df: Dockerfile = parse("")?
+    assert empty_df.instructions.is_empty() && empty_df.stages().is_empty()
+    let comments_only: Dockerfile = parse("# just a comment\n   # another comment\n")?
+    assert comments_only.instructions.is_empty() && comments_only.comments.len() == 2u64
+
+    // Windows `# escape=\`` preserves `\n` / `\t` in quoted ENV paths literally!
+    let win_env_src: str = "# escape=`\nFROM mcr.microsoft.com/windows/nanoserver:ltsc2022\nENV PATH=\"C:\\Windows\\new_tools\\tab\"\n"
+    let win_df: Dockerfile = parse(win_env_src)?
+    let we: EnvInstr = win_df.instructions[1u64].as_env() ?? EnvInstr { vars: Vec.new<KeyValue>(), is_legacy: true }
+    assert we.vars[0u64].value == "C:\\Windows\\new_tools\\tab"
+    let win_rt: Dockerfile = parse(to_dockerfile_string(win_df))?
+    let we2: EnvInstr = win_rt.instructions[1u64].as_env() ?? EnvInstr { vars: Vec.new<KeyValue>(), is_legacy: true }
+    assert we2.vars[0u64].value == "C:\\Windows\\new_tools\\tab"
+
+    // Multiple heredocs in a single RUN instruction + empty heredoc + ADD heredoc
+    let multi_hd: str = r#"FROM alpine:3.19
+RUN cat <<A > /a && cat <<B > /b
+first
+A
+second
+B
+RUN <<EMPTY
+EMPTY
+ADD <<CFG /etc/app.cfg
+k=v
+CFG
+"#
+    let hdf: Dockerfile = parse(multi_hd)?
+    assert hdf.instructions.len() == 4u64
+    let r_multi: RunInstr = hdf.instructions[1u64].as_run() ?? fail_test_run()
+    let hs: Vec<Heredoc> = r_multi.cmd.as_heredocs() ?? Vec.new<Heredoc>()
+    assert hs.len() == 2u64
+    assert hs[0u64].delimiter == "A" && hs[0u64].content == "first\n"
+    assert hs[1u64].delimiter == "B" && hs[1u64].content == "second\n"
+
+    let r_empty: RunInstr = hdf.instructions[2u64].as_run() ?? fail_test_run()
+    let he: Vec<Heredoc> = r_empty.cmd.as_heredocs() ?? Vec.new<Heredoc>()
+    assert he.len() == 1u64 && he[0u64].content == ""
+
+    let add_hd: AddInstr = hdf.instructions[3u64].as_add() ?? AddInstr { flags: Vec.new<Flag>(), sources: Vec.new<str>(), destination: "", heredocs: Vec.new<Heredoc>(), is_exec_form: false }
+    assert add_hd.heredocs.len() == 1u64 && add_hd.heredocs[0u64].content == "k=v\n"
+
+    // Error.format includes line numbers and byte ranges
+    let single_err: Error = Error.new(.InvalidSyntax, Span.new(3u64, 3u64, 10u64, 20u64), "bad token")
+    assert single_err.format() == "line 3 (bytes 10..20): bad token"
+    let multi_err: Error = Error.new(.UnterminatedHeredoc, Span.new(2u64, 5u64, 12u64, 48u64), "eof")
+    assert multi_err.format() == "lines 2-5 (bytes 12..48): eof"
+}

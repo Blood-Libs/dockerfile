@@ -1,0 +1,613 @@
+/// Complete Dockerfile / Containerfile AST types covering parser directives, BuildKit heredocs,
+/// structured OCI `ImageRef`, all 18 standard instructions, and top-level `Dockerfile` representation.
+namespace dockerfile
+
+/// A single parser directive found at the top of a Dockerfile (e.g. `# syntax=...`, `# escape=\``).
+@derive(Eq, Show)
+pub struct Directive {
+    pub name: str,
+    pub value: str,
+    pub span: Span,
+}
+
+/// Parsed top-of-file Dockerfile parser directives.
+@derive(Eq, Show)
+pub struct ParserDirectives {
+    pub syntax: Option<str>,
+    pub escape: u8,
+    pub check: Option<str>,
+    pub raw: Vec<Directive>,
+}
+
+/// Construct default `ParserDirectives` with `\` (`92u8`) escape character and no directives.
+pub fn ParserDirectives.default() -> ParserDirectives {
+    ParserDirectives {
+        syntax: .None,
+        escape: 92u8,
+        check: .None,
+        raw: Vec.new<Directive>(),
+    }
+}
+
+/// A `# ...` comment captured with its exact source span.
+@derive(Eq, Show)
+pub struct Comment {
+    pub text: str,
+    pub span: Span,
+}
+
+/// An instruction flag such as `--platform=linux/amd64`, `--mount=type=cache,target=/cache`, or `--link`.
+@derive(Eq, Show)
+pub struct Flag {
+    pub name: str,
+    pub value: Option<str>,
+    pub span: Span,
+}
+
+/// Return `true` if a boolean flag is enabled (bare `--flag`, `--flag=true`, or `--flag=1`).
+pub fn Flag.is_enabled(f: Flag) -> bool {
+    match f.value {
+        .None => true,
+        .Some(v) => ascii_eq_ignore_case(v, "true") || v == "1",
+    }
+}
+
+/// Find the first flag matching `name` (case-insensitive) in `flags`.
+pub fn find_flag_value(flags: Vec<Flag>, name: str) -> Option<str> {
+    for i in 0u64..flags.len() {
+        if flags.get_view(i) is .Some(f) {
+            if ascii_eq_ignore_case(f.name, name) {
+                return f.value.clone()
+            }
+        }
+    }
+    .None
+}
+
+/// Check whether `flags` contains any flag with `name` (case-insensitive).
+pub fn has_flag(flags: Vec<Flag>, name: str) -> bool {
+    for i in 0u64..flags.len() {
+        if flags.get_view(i) is .Some(f) {
+            if ascii_eq_ignore_case(f.name, name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// A BuildKit heredoc block (`<<EOF`, `<<-EOF`, `<<"EOF"`, `<<'EOF'`).
+@derive(Eq, Show)
+pub struct Heredoc {
+    pub delimiter: str,
+    pub chomp: bool,
+    pub expand: bool,
+    pub content: str,
+    pub span: Span,
+}
+
+/// Execution form for `RUN`, `CMD`, `ENTRYPOINT`, and `HEALTHCHECK CMD`.
+@derive(Eq, Show)
+pub enum CommandForm {
+    /// Shell form string with line continuations resolved and inline continuation comments stripped.
+    Shell { raw: str },
+    /// JSON exec array form (e.g. `["/bin/app", "--serve"]`).
+    Exec { args: Vec<str> },
+    /// BuildKit heredoc form (e.g. `RUN <<EOF ... EOF` or `RUN python3 <<EOF ... EOF`).
+    Heredoc { command: str, heredocs: Vec<Heredoc> },
+}
+
+/// Return the shell string if `cmd` is `CommandForm.Shell`.
+pub fn CommandForm.as_shell(cmd: CommandForm) -> Option<str> {
+    match cmd {
+        .Shell { raw } => .Some(raw.clone()),
+        _ => .None,
+    }
+}
+
+/// Return the exec argument vector if `cmd` is `CommandForm.Exec`.
+pub fn CommandForm.as_exec(cmd: CommandForm) -> Option<Vec<str>> {
+    match cmd {
+        .Exec { args } => .Some(args.clone()),
+        _ => .None,
+    }
+}
+
+/// Return the heredocs vector if `cmd` is `CommandForm.Heredoc`.
+pub fn CommandForm.as_heredocs(cmd: CommandForm) -> Option<Vec<Heredoc>> {
+    match cmd {
+        .Heredoc { command: _, heredocs } => .Some(heredocs.clone()),
+        _ => .None,
+    }
+}
+
+/// Structured OCI / Docker container image reference (`[registry/]repository[:tag][@digest]`).
+@derive(Eq, Show)
+pub struct ImageRef {
+    pub registry: Option<str>,
+    pub repository: str,
+    pub tag: Option<str>,
+    pub digest: Option<str>,
+}
+
+/// Test whether a leading path component before `/` denotes a registry host per Docker distribution rules
+/// (`localhost`, or contains `.` or `:` outside `${...}`).
+priv fn is_registry_host(bytes: [u8], lo: u64, hi: u64) -> bool {
+    let len: u64 = hi - lo
+    if len == 9u64 && slice_str(bytes, lo, hi) == "localhost" {
+        return true
+    }
+    let brace_depth: u64 = 0u64
+    let i: u64 = lo
+    while i < hi {
+        let b: u8 = bytes[i]
+        if b == 36u8 && i + 1u64 < hi && bytes[i + 1u64] == 123u8 {
+            brace_depth += 1u64
+            i += 2u64
+            continue
+        }
+        if b == 125u8 && brace_depth > 0u64 {
+            brace_depth -= 1u64
+            i += 1u64
+            continue
+        }
+        if brace_depth == 0u64 && (b == 46u8 || b == 58u8) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Find the first index of byte `target` in `bytes[lo..hi]` outside `${...}` expansions, or `hi` if absent.
+priv fn find_outside_braces(bytes: [u8], lo: u64, hi: u64, target: u8) -> u64 {
+    let brace_depth: u64 = 0u64
+    let i: u64 = lo
+    while i < hi {
+        let b: u8 = bytes[i]
+        if b == 36u8 && i + 1u64 < hi && bytes[i + 1u64] == 123u8 {
+            brace_depth += 1u64
+            i += 2u64
+            continue
+        }
+        if b == 125u8 && brace_depth > 0u64 {
+            brace_depth -= 1u64
+            i += 1u64
+            continue
+        }
+        if brace_depth == 0u64 && b == target {
+            return i
+        }
+        i += 1u64
+    }
+    hi
+}
+
+/// Parse an OCI / Docker image reference string into `ImageRef { registry, repository, tag, digest }`.
+/// Handles Docker Hub shorthand, custom registries with ports, `localhost`, `:tag`, `@digest`,
+/// combined `:tag@digest`, and `${VAR:-default}` variable expressions.
+pub fn ImageRef.parse(raw: str) -> ImageRef {
+    let bytes: [u8] = raw
+    let n: u64 = bytes.len
+    if n == 0u64 {
+        return ImageRef {
+            registry: .None,
+            repository: "",
+            tag: .None,
+            digest: .None,
+        }
+    }
+
+    // 1. Detect optional registry prefix before the first `/` (outside `${...}`).
+    let slash_pos: u64 = find_outside_braces(bytes, 0u64, n, 47u8)
+    let registry: Option<str> = .None
+    let repo_start: u64 = 0u64
+    if slash_pos < n && slash_pos > 0u64 && is_registry_host(bytes, 0u64, slash_pos) {
+        registry = .Some(slice_str(bytes, 0u64, slash_pos))
+        repo_start = slash_pos + 1u64
+    }
+
+    // 2. Detect optional `@digest` (outside `${...}`).
+    let at_pos: u64 = find_outside_braces(bytes, repo_start, n, 64u8)
+    let digest: Option<str> = .None
+    let name_end: u64 = n
+    if at_pos < n {
+        digest = .Some(slice_str(bytes, at_pos + 1u64, n))
+        name_end = at_pos
+    }
+
+    // 3. Detect optional `:tag` (outside `${...}`) within `[repo_start, name_end)`.
+    let colon_pos: u64 = find_outside_braces(bytes, repo_start, name_end, 58u8)
+    let tag: Option<str> = .None
+    let repo_end: u64 = name_end
+    if colon_pos < name_end {
+        tag = .Some(slice_str(bytes, colon_pos + 1u64, name_end))
+        repo_end = colon_pos
+    }
+
+    ImageRef {
+        registry,
+        repository: slice_str(bytes, repo_start, repo_end),
+        tag,
+        digest,
+    }
+}
+
+/// Format an `ImageRef` back into its canonical string representation.
+pub fn ImageRef.to_str(img: ImageRef) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    if img.registry is .Some(reg) {
+        out.push_str(reg)
+        out.push_byte(47u8)
+    }
+    out.push_str(img.repository)
+    if img.tag is .Some(t) {
+        out.push_byte(58u8)
+        out.push_str(t)
+    }
+    if img.digest is .Some(d) {
+        out.push_byte(64u8)
+        out.push_str(d)
+    }
+    out.to_str() ?? ""
+}
+
+/// Return `true` if `img` refers to the special empty `scratch` base image.
+pub fn ImageRef.is_scratch(img: ImageRef) -> bool {
+    img.registry.is_none()
+        && img.tag.is_none()
+        && img.digest.is_none()
+        && ascii_eq_ignore_case(img.repository, "scratch")
+}
+
+/// Validate an OCI image digest string (`sha256:<64 hex>`, `sha384:<96 hex>`, or `sha512:<128 hex>`).
+/// Returns `true` if the digest contains a variable reference `$` (deferred until build-time expansion).
+pub fn is_valid_digest(digest: str) -> bool {
+    let bytes: [u8] = digest
+    if bytes.len == 0u64 { return false }
+    for i in 0u64..bytes.len {
+        if bytes[i] == 36u8 { return true }
+    }
+    let colon: u64 = bytes.len
+    for i in 0u64..bytes.len {
+        if bytes[i] == 58u8 {
+            colon = i
+            break
+        }
+    }
+    if colon == bytes.len || colon == 0u64 { return false }
+    let algo: str = slice_str(bytes, 0u64, colon)
+    let hex_len: u64 = bytes.len - (colon + 1u64)
+    let expected_len: u64 = if algo == "sha256" {
+        64u64
+    } else if algo == "sha384" {
+        96u64
+    } else if algo == "sha512" {
+        128u64
+    } else {
+        return false
+    }
+    if hex_len != expected_len { return false }
+    for i in (colon + 1u64)..bytes.len {
+        if !is_ascii_hex(bytes[i]) { return false }
+    }
+    true
+}
+
+/// Key/value pair used by `ENV` and `LABEL`.
+@derive(Eq, Show)
+pub struct KeyValue {
+    pub key: str,
+    pub value: str,
+    pub span: Span,
+}
+
+/// Build argument declaration (`name[=default]`) used by `ARG`.
+@derive(Eq, Show)
+pub struct ArgDecl {
+    pub name: str,
+    pub default_value: Option<str>,
+    pub span: Span,
+}
+
+/// Exposed container port specification (`port[/protocol]`, default protocol `"tcp"`).
+@derive(Eq, Show)
+pub struct PortSpec {
+    pub port: str,
+    pub protocol: str,
+    pub span: Span,
+}
+
+/// Variant payload for `HEALTHCHECK`.
+@derive(Eq, Show)
+pub enum HealthcheckKind {
+    None,
+    Cmd { flags: Vec<Flag>, cmd: CommandForm },
+}
+
+/// `FROM [--platform=...] <image>[:tag|@digest] [AS <name>]`
+@derive(Eq, Show)
+pub struct FromInstr {
+    pub flags: Vec<Flag>,
+    pub image_raw: str,
+    pub image: ImageRef,
+    pub alias: Option<str>,
+    pub stage_index: u64,
+}
+
+/// `RUN [--mount=...] [--network=...] [--security=...] <shell | exec | heredoc>`
+@derive(Eq, Show)
+pub struct RunInstr {
+    pub flags: Vec<Flag>,
+    pub cmd: CommandForm,
+}
+
+/// `CMD <shell | exec>`
+@derive(Eq, Show)
+pub struct CmdInstr {
+    pub cmd: CommandForm,
+}
+
+/// `ENTRYPOINT <shell | exec>`
+@derive(Eq, Show)
+pub struct EntrypointInstr {
+    pub cmd: CommandForm,
+}
+
+/// `COPY [--from=...] [--chown=...] [--chmod=...] [--link] [--parents] [--exclude=...] <srcs...> <dest>`
+@derive(Eq, Show)
+pub struct CopyInstr {
+    pub flags: Vec<Flag>,
+    pub sources: Vec<str>,
+    pub destination: str,
+    pub heredocs: Vec<Heredoc>,
+    pub is_exec_form: bool,
+}
+
+/// `ADD [--keep-git-dir=...] [--checksum=...] [--chown=...] [--chmod=...] [--link] [--exclude=...] <srcs...> <dest>`
+@derive(Eq, Show)
+pub struct AddInstr {
+    pub flags: Vec<Flag>,
+    pub sources: Vec<str>,
+    pub destination: str,
+    pub heredocs: Vec<Heredoc>,
+    pub is_exec_form: bool,
+}
+
+/// `ENV <k=v ... | legacy k v>`
+@derive(Eq, Show)
+pub struct EnvInstr {
+    pub vars: Vec<KeyValue>,
+    pub is_legacy: bool,
+}
+
+/// `ARG <name>[=<default>] ...`
+@derive(Eq, Show)
+pub struct ArgInstr {
+    pub args: Vec<ArgDecl>,
+}
+
+/// `LABEL <k=v ... | legacy k v>`
+@derive(Eq, Show)
+pub struct LabelInstr {
+    pub labels: Vec<KeyValue>,
+    pub is_legacy: bool,
+}
+
+/// `EXPOSE <port>[/<tcp|udp|sctp>] ...`
+@derive(Eq, Show)
+pub struct ExposeInstr {
+    pub ports: Vec<PortSpec>,
+}
+
+/// `WORKDIR <path>`
+@derive(Eq, Show)
+pub struct WorkdirInstr {
+    pub path: str,
+}
+
+/// `USER <user>[:<group>]`
+@derive(Eq, Show)
+pub struct UserInstr {
+    pub user: str,
+    pub group: Option<str>,
+}
+
+/// `VOLUME <shell | exec>`
+@derive(Eq, Show)
+pub struct VolumeInstr {
+    pub paths: Vec<str>,
+    pub is_exec_form: bool,
+}
+
+/// `SHELL <exec-json>`
+@derive(Eq, Show)
+pub struct ShellInstr {
+    pub shell: Vec<str>,
+}
+
+/// `STOPSIGNAL <signal>`
+@derive(Eq, Show)
+pub struct StopsignalInstr {
+    pub signal: str,
+}
+
+/// `HEALTHCHECK NONE | [flags...] CMD <...>`
+@derive(Eq, Show)
+pub struct HealthcheckInstr {
+    pub kind: HealthcheckKind,
+}
+
+/// `ONBUILD <Instruction>` (nested Dockerfile instruction).
+@derive(Eq, Show)
+pub struct OnbuildInstr {
+    pub instruction: std.Box<Instruction>,
+}
+
+/// `MAINTAINER <text>` (legacy deprecated instruction).
+@derive(Eq, Show)
+pub struct MaintainerInstr {
+    pub text: str,
+}
+
+/// Unrecognized custom instruction (only produced when `ParseOptions { allow_unknown: true }`).
+@derive(Eq, Show)
+pub struct UnknownInstr {
+    pub keyword: str,
+    pub args: str,
+}
+
+/// Discriminated union of all 18 standard Dockerfile / Containerfile instructions plus optional `Unknown`.
+@derive(Eq, Show)
+pub enum InstructionKind {
+    From(FromInstr),
+    Run(RunInstr),
+    Cmd(CmdInstr),
+    Entrypoint(EntrypointInstr),
+    Copy(CopyInstr),
+    Add(AddInstr),
+    Env(EnvInstr),
+    Arg(ArgInstr),
+    Label(LabelInstr),
+    Expose(ExposeInstr),
+    Workdir(WorkdirInstr),
+    User(UserInstr),
+    Volume(VolumeInstr),
+    Shell(ShellInstr),
+    Stopsignal(StopsignalInstr),
+    Healthcheck(HealthcheckInstr),
+    Onbuild(OnbuildInstr),
+    Maintainer(MaintainerInstr),
+    Unknown(UnknownInstr),
+}
+
+/// A parsed Dockerfile instruction with normalized uppercase keyword and exact source `Span`.
+@derive(Eq, Show)
+pub struct Instruction {
+    pub keyword: str,
+    pub span: Span,
+    pub kind: InstructionKind,
+}
+
+/// Extract `FromInstr` if `ins` is a `FROM` instruction.
+pub fn Instruction.as_from(ins: Instruction) -> Option<FromInstr> {
+    match ins.kind { .From(v) => .Some(v.clone()), _ => .None }
+}
+
+/// Extract `RunInstr` if `ins` is a `RUN` instruction.
+pub fn Instruction.as_run(ins: Instruction) -> Option<RunInstr> {
+    match ins.kind { .Run(v) => .Some(v.clone()), _ => .None }
+}
+
+/// Extract `CmdInstr` if `ins` is a `CMD` instruction.
+pub fn Instruction.as_cmd(ins: Instruction) -> Option<CmdInstr> {
+    match ins.kind { .Cmd(v) => .Some(v.clone()), _ => .None }
+}
+
+/// Extract `EntrypointInstr` if `ins` is an `ENTRYPOINT` instruction.
+pub fn Instruction.as_entrypoint(ins: Instruction) -> Option<EntrypointInstr> {
+    match ins.kind { .Entrypoint(v) => .Some(v.clone()), _ => .None }
+}
+
+/// Extract `CopyInstr` if `ins` is a `COPY` instruction.
+pub fn Instruction.as_copy(ins: Instruction) -> Option<CopyInstr> {
+    match ins.kind { .Copy(v) => .Some(v.clone()), _ => .None }
+}
+
+/// Extract `AddInstr` if `ins` is an `ADD` instruction.
+pub fn Instruction.as_add(ins: Instruction) -> Option<AddInstr> {
+    match ins.kind { .Add(v) => .Some(v.clone()), _ => .None }
+}
+
+/// Extract `EnvInstr` if `ins` is an `ENV` instruction.
+pub fn Instruction.as_env(ins: Instruction) -> Option<EnvInstr> {
+    match ins.kind { .Env(v) => .Some(v.clone()), _ => .None }
+}
+
+/// Extract `ArgInstr` if `ins` is an `ARG` instruction.
+pub fn Instruction.as_arg(ins: Instruction) -> Option<ArgInstr> {
+    match ins.kind { .Arg(v) => .Some(v.clone()), _ => .None }
+}
+
+/// Extract `LabelInstr` if `ins` is a `LABEL` instruction.
+pub fn Instruction.as_label(ins: Instruction) -> Option<LabelInstr> {
+    match ins.kind { .Label(v) => .Some(v.clone()), _ => .None }
+}
+
+/// Extract `ExposeInstr` if `ins` is an `EXPOSE` instruction.
+pub fn Instruction.as_expose(ins: Instruction) -> Option<ExposeInstr> {
+    match ins.kind { .Expose(v) => .Some(v.clone()), _ => .None }
+}
+
+/// Extract `WorkdirInstr` if `ins` is a `WORKDIR` instruction.
+pub fn Instruction.as_workdir(ins: Instruction) -> Option<WorkdirInstr> {
+    match ins.kind { .Workdir(v) => .Some(v.clone()), _ => .None }
+}
+
+/// Extract `UserInstr` if `ins` is a `USER` instruction.
+pub fn Instruction.as_user(ins: Instruction) -> Option<UserInstr> {
+    match ins.kind { .User(v) => .Some(v.clone()), _ => .None }
+}
+
+/// Extract `VolumeInstr` if `ins` is a `VOLUME` instruction.
+pub fn Instruction.as_volume(ins: Instruction) -> Option<VolumeInstr> {
+    match ins.kind { .Volume(v) => .Some(v.clone()), _ => .None }
+}
+
+/// Extract `ShellInstr` if `ins` is a `SHELL` instruction.
+pub fn Instruction.as_shell(ins: Instruction) -> Option<ShellInstr> {
+    match ins.kind { .Shell(v) => .Some(v.clone()), _ => .None }
+}
+
+/// Extract `StopsignalInstr` if `ins` is a `STOPSIGNAL` instruction.
+pub fn Instruction.as_stopsignal(ins: Instruction) -> Option<StopsignalInstr> {
+    match ins.kind { .Stopsignal(v) => .Some(v.clone()), _ => .None }
+}
+
+/// Extract `HealthcheckInstr` if `ins` is a `HEALTHCHECK` instruction.
+pub fn Instruction.as_healthcheck(ins: Instruction) -> Option<HealthcheckInstr> {
+    match ins.kind { .Healthcheck(v) => .Some(v.clone()), _ => .None }
+}
+
+/// Extract `OnbuildInstr` if `ins` is an `ONBUILD` instruction.
+pub fn Instruction.as_onbuild(ins: Instruction) -> Option<OnbuildInstr> {
+    match ins.kind { .Onbuild(v) => .Some(v.clone()), _ => .None }
+}
+
+/// Extract `MaintainerInstr` if `ins` is a `MAINTAINER` instruction.
+pub fn Instruction.as_maintainer(ins: Instruction) -> Option<MaintainerInstr> {
+    match ins.kind { .Maintainer(v) => .Some(v.clone()), _ => .None }
+}
+
+/// Parser configuration options.
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    /// When `true`, unrecognized instruction keywords are stored as `InstructionKind.Unknown` instead of failing.
+    pub allow_unknown: bool,
+}
+
+/// Default strict Dockerfile parser options (`allow_unknown: false`).
+pub fn ParseOptions.default() -> ParseOptions {
+    ParseOptions { allow_unknown: false }
+}
+
+/// Complete parsed Dockerfile / Containerfile AST.
+@derive(Eq, Show)
+pub struct Dockerfile {
+    pub directives: ParserDirectives,
+    pub global_args: Vec<ArgDecl>,
+    pub instructions: Vec<Instruction>,
+    pub comments: Vec<Comment>,
+}
+
+/// Find a global `ARG` declaration (appearing before the first `FROM`) by exact name.
+pub fn Dockerfile.get_global_arg(df: Dockerfile, name: str) -> Option<ArgDecl> {
+    for i in 0u64..df.global_args.len() {
+        if df.global_args.get_view(i) is .Some(a) {
+            if a.name == name {
+                return .Some(a.to_owned())
+            }
+        }
+    }
+    .None
+}
