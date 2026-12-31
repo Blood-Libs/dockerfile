@@ -1,5 +1,9 @@
 # `dockerfile`
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/dockerfile@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood `v0.0.26` **Dockerfile / Containerfile** parser, complete 18-instruction AST, BuildKit heredoc processor, multi-stage dependency graph & topological sorter, POSIX Docker variable expander, built-in security/best-practice linter, clean formatter, and RFC 8259 JSON exporter.
 
 - **Zero capabilities (`caps: []`)**, **0 `unsafe`**, **0 external dependencies** (Blood `std` only).
@@ -128,6 +132,27 @@ let normalized: str = dockerfile.to_dockerfile_string(bad)
 - **Text splicing (`Splicer`):** In-place byte-offset source rewriting (`Splicer` from `dockerfile-parser-rs`) is not included in `v0.1.0`; use `Span` byte offsets directly or `to_dockerfile_string` for normalized emission.
 - **Shell AST parsing inside `RUN`:** `RUN` shell commands are parsed as logical strings/heredocs rather than a full POSIX/Bash AST (so deep bash-only lint rules such as `apt-get` cache cleanup are outside `v0.1.0` scope).
 - **BuildKit `--mount=type=bind,from=<stage>` dependencies:** `stages.blood` tracks `FROM <stage>` and `COPY --from=<stage|index>` dependencies; extracting `from=` inside `RUN --mount` CSV options is left for a future release.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `dockerfile-parser` 0.9.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`5752582185793701041`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 65-dockerfile Benchmark Workload (Multi-Stage Dockerfile Parsing, Instruction AST & Stage Graph)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.702 ms/call | 1.644 ms/call | **Blood 2.34× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2164 KiB | 3236 KiB | -33% |
+| **Native ELF binary** (stripped release) | 278.2 KiB | 1879.8 KiB | -85% |
+| **Release build time** (cold) | 2.1s | 12.9s | 6.1× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 2.167 ms/call | 2.779 ms/call | **Blood 1.28× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 162.1 KiB / **54.9 KiB** | 1235.4 KiB / 370.7 KiB | -85% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 107.7 KiB / **42.6 KiB** | 902.3 KiB / 314.7 KiB | -86% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0` (0.81s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 2.34× faster natively** (`0.702 ms` vs `1.644 ms`) and **Blood is 1.28× faster in WASM32** (-86% `Oz` gz), with `0 unsafe`, `caps: []`, -85% native ELF, and -33% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## Credits & License
 
