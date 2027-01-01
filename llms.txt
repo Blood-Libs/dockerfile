@@ -1,0 +1,29 @@
+# dockerfile (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Dockerfile/Containerfile parser, AST, heredocs, parser directives, multi-stage build graph, ARG expansion, and linter
+
+- Version: v0.1.0
+- Package name: dockerfile
+- Install: `blood pkg add github:Blood-Libs/dockerfile@v0.1.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/dockerfile
+- Docs: https://blood-libs.github.io/dockerfile/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.702 ms vs Rust 1.644 ms (2.34x Rust/Blood)
+- WASM32: Blood 2.167 ms vs Rust 2.779 ms
+- Native ELF: Blood 278.2 KiB vs Rust 1879.8 KiB (-85%)
+- Peak RSS: Blood 2164 KiB vs Rust 3236 KiB (-33%)
+
+## Modules (8 source files, 5848 LOC, 18 pub fn)
+- `ast.blood` (613 LOC, 3 pub fn, 34 pub types)
+- `error.blood` (171 LOC, 0 pub fn, 3 pub types)
+- `expand.blood` (481 LOC, 8 pub fn, 2 pub types)
+- `format.blood` (701 LOC, 3 pub fn, 0 pub types)
+- `lexer.blood` (571 LOC, 0 pub fn, 0 pub types)
+- `lint.blood` (538 LOC, 2 pub fn, 3 pub types)
+- `parser.blood` (1130 LOC, 2 pub fn, 0 pub types)
+- `stages.blood` (402 LOC, 0 pub fn, 7 pub types)
